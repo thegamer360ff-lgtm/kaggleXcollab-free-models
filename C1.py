@@ -734,7 +734,14 @@ def start_freebuff_login():
             if pid == 0:
                 os.environ["NO_COLOR"] = "1"
                 os.environ["TERM"] = "xterm-256color"
+                os.environ["COLUMNS"] = "500"
+                os.environ["LINES"] = "30"
                 os.execvp(fb_bin, [fb_bin, "login"])
+            try:
+                import fcntl, termios, struct
+                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 500, 0, 0))
+            except Exception:
+                pass
             end_ts = time.time() + 180
             while time.time() < end_ts:
                 if is_freebuff_logged_in():
@@ -753,9 +760,10 @@ def start_freebuff_login():
                     txt = _strip_ansi(chunk.decode("utf-8", errors="replace"))
                     with FB_LOCK:
                         FB_LOGIN["log"] = (FB_LOGIN["log"] + txt)[-4000:]
-                        m = _URL_RE.search(FB_LOGIN["log"])
-                        if m and not FB_LOGIN["url"]:
-                            FB_LOGIN["url"] = m.group(0).rstrip(".,;:")
+                        _urls = [u.rstrip(".,;:)") for u in _URL_RE.findall(FB_LOGIN["log"])]
+                        _best = next((u for u in _urls if "freebuff.com/login" in u or "auth_code=" in u), "") or (_urls[0] if _urls else "")
+                        if _best and (not FB_LOGIN["url"] or ("freebuff.com/login" in _best and "freebuff.com/login" not in FB_LOGIN["url"])):
+                            FB_LOGIN["url"] = _best
             try:
                 os.close(fd)
             except OSError:
@@ -1293,6 +1301,7 @@ def _gd_iter_local_files():
     return items
 
 def gdrive_sync_now():
+    _gd_refresh_if_needed()
     with GDRIVE_LOCK:
         if not GDRIVE_STATE["connected"]:
             return {"ok": False, "error": "Google Drive not connected."}
@@ -1390,6 +1399,128 @@ def gdrive_import_file(file_id: str, name: str):
         return {"ok": True, "name": safe_fn, "full_path": dst, "rel": "inputs/" + safe_fn}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+GDRIVE_CLIENT_ID = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
+GDRIVE_CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
+GDRIVE_STATE.setdefault("refresh_token", "")
+GDRIVE_STATE.setdefault("token_expiry", 0.0)
+GDRIVE_STATE.setdefault("public_url", "")
+
+def gdrive_save_oauth_client(cid: str, csec: str):
+    global GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET
+    cid = (cid or "").strip()
+    csec = (csec or "").strip()
+    if not cid or not csec:
+        return {"ok": False, "error": "Both Client ID and Client Secret are required."}
+    GDRIVE_CLIENT_ID = cid
+    GDRIVE_CLIENT_SECRET = csec
+    try:
+        with open(os.path.join(HOME, ".adda_gdrive_oauth.json"), "w", encoding="utf-8") as _f:
+            json.dump({"client_id": cid, "client_secret": csec}, _f)
+    except Exception:
+        pass
+    return {"ok": True, "configured": True}
+
+def _gd_load_oauth_client():
+    global GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET
+    if GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET:
+        return GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET
+    fp = os.path.join(HOME, ".adda_gdrive_oauth.json")
+    if os.path.isfile(fp):
+        try:
+            with open(fp, encoding="utf-8") as _f:
+                d = json.load(_f)
+            GDRIVE_CLIENT_ID = d.get("client_id", "").strip()
+            GDRIVE_CLIENT_SECRET = d.get("client_secret", "").strip()
+        except Exception:
+            pass
+    return GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET
+
+def gdrive_build_auth_url():
+    cid, csec = _gd_load_oauth_client()
+    pub = GDRIVE_STATE.get("public_url", "").rstrip("/")
+    if not cid or not csec:
+        return None, "OAuth Client ID/Secret not configured yet. Open 'One-time Google OAuth Setup' below."
+    if not pub:
+        return None, "Public tunnel URL not ready yet."
+    redir = pub + "/gdrive_callback"
+    params = urllib.parse.urlencode({
+        "client_id": cid,
+        "redirect_uri": redir,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/drive.file",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": ACCESS_TOKEN,
+    })
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + params, ""
+
+def gdrive_exchange_code(code: str):
+    cid, csec = _gd_load_oauth_client()
+    pub = GDRIVE_STATE.get("public_url", "").rstrip("/")
+    if not cid or not csec or not pub:
+        return {"ok": False, "error": "OAuth Client ID/Secret or public URL missing."}
+    redir = pub + "/gdrive_callback"
+    data = urllib.parse.urlencode({
+        "code": code,
+        "client_id": cid,
+        "client_secret": csec,
+        "redirect_uri": redir,
+        "grant_type": "authorization_code",
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            tok_d = json.loads(resp.read().decode("utf-8"))
+        at = tok_d.get("access_token", "")
+        rt = tok_d.get("refresh_token", "")
+        exp = time.time() + float(tok_d.get("expires_in", 3500)) - 60
+        if not at:
+            return {"ok": False, "error": "No access_token returned by Google."}
+        with GDRIVE_LOCK:
+            GDRIVE_STATE["refresh_token"] = rt or GDRIVE_STATE.get("refresh_token", "")
+            GDRIVE_STATE["token_expiry"] = exp
+        return gdrive_connect_token(at)
+    except Exception as e:
+        return {"ok": False, "error": f"Token exchange failed: {e}"}
+
+def _gd_refresh_if_needed():
+    with GDRIVE_LOCK:
+        mode = GDRIVE_STATE.get("mode")
+        rt = GDRIVE_STATE.get("refresh_token", "")
+        exp = float(GDRIVE_STATE.get("token_expiry", 0.0) or 0.0)
+    if mode != "oauth_api" or not rt or time.time() < exp:
+        return
+    cid, csec = _gd_load_oauth_client()
+    if not cid or not csec:
+        return
+    try:
+        data = urllib.parse.urlencode({
+            "client_id": cid,
+            "client_secret": csec,
+            "refresh_token": rt,
+            "grant_type": "refresh_token",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        if d.get("access_token"):
+            with GDRIVE_LOCK:
+                GDRIVE_STATE["access_token"] = d["access_token"]
+                GDRIVE_STATE["token_expiry"] = time.time() + float(d.get("expires_in", 3500)) - 60
+    except Exception:
+        pass
 
 def _gd_start_backup_loop():
     with GDRIVE_LOCK:
