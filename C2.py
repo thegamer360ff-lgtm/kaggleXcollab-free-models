@@ -45,7 +45,7 @@ PAGE = PAGE_HEAD + r"""</head>
       </button>
     </div>
     <div class="engine-pills" id="enginePills">
-      <button class="eng-pill" data-eng="freebuff">Freebuff</button>
+      <button class="eng-pill" data-eng="freebuff" title="Freebuff TUI (1-time login)">Freebuff</button>
       <button class="eng-pill active" data-eng="opencode">OpenCode CLI</button>
       <button class="eng-pill" data-eng="claude">Claude Code CLI</button>
       <button class="eng-pill" data-eng="native">Native Agent</button>
@@ -313,10 +313,14 @@ PAGE = PAGE_HEAD + r"""</head>
     <div style="color:var(--text-2);line-height:1.45">Freebuff requires a <b>1-time login</b> (no API key or card needed; ad-funded free models) and runs as an interactive terminal agent.</div>
     <div class="fb-login-row">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button type="button" class="fb-btn primary" id="fbLoginBtn">1-Click Login</button>
+        <button type="button" class="fb-btn primary" id="fbLoginBtn">1-Click Login / New Link</button>
         <a class="fb-btn" id="fbLoginLink" href="#" target="_blank" rel="noopener" style="display:none">Open Login Link ↗</a>
       </div>
       <span id="fbLoginNote" style="font-size:12px;color:var(--muted)"></span>
+    </div>
+    <div id="fbUrlRow" style="display:none;gap:6px;align-items:center;width:100%">
+      <input class="fb-term-inp" id="fbUrlInp" readonly>
+      <button type="button" class="fb-btn" id="fbCopyBtn">Copy</button>
     </div>
   </div>
   <div style="font-size:12.5px;color:var(--text-2);background:var(--surface-2,#1a1d24);border:1px solid var(--border);border-radius:10px;padding:10px 12px;line-height:1.45">
@@ -377,13 +381,24 @@ const isAnthropicModel = m => {
   const s = (typeof m === 'string' ? m : (m.id || '')).toLowerCase();
   return s.includes('claude') || s.includes('anthropic');
 };
+const FREE_PROVS = ['opencode-free', 'kilo-free', 'freebuff-free', 'local-gpu'];
+// Claude Code CLI works with Anthropic models (Kaggle proxy) AND with the login-free Kilo gateway models.
+const isClaudeCodeModel = m => {
+  if (!m) return false;
+  const id = (typeof m === 'string' ? m : (m.id || ''));
+  if (id.startsWith('kilo/')) return true;
+  return isAnthropicModel(m) && !id.startsWith('opencode/') && !id.startsWith('freebuff/');
+};
+const betterModel = (a, b) => ((b.rank || 0) - (a.rank || 0)) || (b.max_output - a.max_output);
 function ensureClaudeCompatible() {
   if (mode !== 'work' || workEngine !== 'claude') return;
   const res = resolveModel();
-  if (isAnthropicModel(res)) return;
-  const claudePool = modelList.filter(x => isAnthropicModel(x) && x.provider !== 'opencode-free');
+  if (isClaudeCodeModel(res)) return;
+  const all = modelList.filter(x => isClaudeCodeModel(x));
+  const paid = all.filter(x => !FREE_PROVS.includes(x.provider));
+  const claudePool = paid.length ? paid : all;
   if (claudePool.length) {
-    selectedModel = claudePool.slice().sort((a,b) => b.max_output - a.max_output)[0].id;
+    selectedModel = claudePool.slice().sort(betterModel)[0].id;
     updateBadges();
     saveAll();
   }
@@ -440,15 +455,18 @@ $('shade').onclick = closeOverlays;
 function resolveModel() {
   if (!modelList.length) return '';
   if (selectedModel === 'auto') {
-    const kagglePaid = modelList.filter(x => x.provider !== 'opencode-free' && x.provider !== 'local-gpu');
+    // paid Kaggle models > best free frontier gateway model (Kilo/OpenCode) > local GPU > Freebuff (needs login) > anything
+    const paid = modelList.filter(x => !FREE_PROVS.includes(x.provider));
+    const gw = modelList.filter(x => x.provider === 'kilo-free' || x.provider === 'opencode-free');
     const localGpu = modelList.filter(x => x.provider === 'local-gpu');
-    const pool = kagglePaid.length ? kagglePaid : (localGpu.length ? localGpu : modelList);
-    return pool.slice().sort((a,b) => b.max_output - a.max_output)[0].id;
+    const fb = modelList.filter(x => x.provider === 'freebuff-free');
+    const pool = paid.length ? paid : (gw.length ? gw : (localGpu.length ? localGpu : (fb.length ? fb : modelList)));
+    return pool.slice().sort(betterModel)[0].id;
   }
   if (selectedModel.startsWith('auto:')) {
     const prov = selectedModel.slice(5);
     const pool = modelList.filter(x => x.provider === prov);
-    if (pool.length) return pool.slice().sort((a,b) => b.max_output - a.max_output)[0].id;
+    if (pool.length) return pool.slice().sort(betterModel)[0].id;
   }
   if (modelList.some(x => x.id === selectedModel)) return selectedModel;
   return modelList[0].id;
@@ -486,7 +504,7 @@ function renderModelDropdown(keepFocus = false) {
   const mq = modelQuery.trim().toLowerCase();
   if (!mq) {
     const autoAll = el('button', 'm-opt');
-    autoAll.innerHTML = `<span class="chk">${selectedModel==='auto'?'✓':''}</span><div class="info"><div class="title">Auto (Best Kaggle Model)</div><div class="sub">Highest max output · skips rate-limited free tier</div></div>`;
+    autoAll.innerHTML = `<span class="chk">${selectedModel==='auto'?'✓':''}</span><div class="info"><div class="title">Auto (Best Available)</div><div class="sub">Kaggle models first · else best free frontier model</div></div>`;
     autoAll.onclick = () => { selectedModel = 'auto'; updateBadges(); saveAll(); closeOverlays(); };
     drop.append(autoAll);
   }
@@ -504,23 +522,23 @@ function renderModelDropdown(keepFocus = false) {
     drop.append(el('div', 'm-group', prov));
     const autoKey = 'auto:' + prov;
     const isAutoSel = selectedModel === autoKey;
-    const provLocked = (mode === 'work' && workEngine === 'claude' && !items.some(x => isAnthropicModel(x)));
+    const provLocked = (mode === 'work' && workEngine === 'claude' && !items.some(x => isClaudeCodeModel(x)));
     if (!mq) {
       const pAuto = el('button', 'm-opt' + (provLocked ? ' disabled' : ''));
       pAuto.disabled = provLocked;
-      pAuto.innerHTML = `<span class="chk">${isAutoSel?'✓':''}</span><div class="info"><div class="title">Auto (${escHtml(prov)})</div><div class="sub">${provLocked ? 'Claude Code CLI: Anthropic only' : 'Best ' + escHtml(prov) + ' model · auto max'}</div></div>`;
+      pAuto.innerHTML = `<span class="chk">${isAutoSel?'✓':''}</span><div class="info"><div class="title">Auto (${escHtml(prov)})</div><div class="sub">${provLocked ? 'Claude Code CLI: Claude / Kilo free models only' : 'Best ' + escHtml(prov) + ' model · auto max'}</div></div>`;
       if (!provLocked) pAuto.onclick = () => { selectedModel = autoKey; updateBadges(); saveAll(); closeOverlays(); };
       drop.append(pAuto);
     }
 
     for (const m of items) {
-      const claudeOnlyLock = (mode === 'work' && workEngine === 'claude' && !isAnthropicModel(m));
+      const claudeOnlyLock = (mode === 'work' && workEngine === 'claude' && !isClaudeCodeModel(m));
       const b = el('button', 'm-opt' + (claudeOnlyLock ? ' disabled' : ''));
       const isSel = selectedModel === m.id;
       const isFree = m.price_in === 0 && m.price_out === 0;
       const priceTag = isFree ? `<span class="m-badge free">FREE $0</span>` : `<span class="m-badge">$${escHtml(m.price_in)}/$${escHtml(m.price_out)} /1M</span>`;
-      const lockNote = claudeOnlyLock ? `<span class="m-badge">OpenCode/Native only</span>` : '';
-      b.innerHTML = `<span class="chk">${isSel?'✓':''}</span><div class="info"><div class="title">${escHtml(short(m.id))}</div><div class="sub">${priceTag}<span>${Math.round(m.max_output/1024)}K max</span>${lockNote}</div></div>`;
+      const lockNote = claudeOnlyLock ? `<span class="m-badge">Not for Claude Code</span>` : '';
+      b.innerHTML = `<span class="chk">${isSel?'✓':''}</span><div class="info"><div class="title">${escHtml(short(m.id))}</div><div class="sub">${priceTag}<span>${m.ctx ? '<span>' + Math.round(m.ctx/1000) + 'K ctx</span>' : ''}<span>${Math.round(m.max_output/1024)}K max</span>${(m.rank || 0) >= 85 ? '<span class="m-badge">★ frontier</span>' : ''}${lockNote}</div></div>`;
       b.disabled = claudeOnlyLock;
       if (!claudeOnlyLock) {
         b.onclick = () => { selectedModel = m.id; updateBadges(); saveAll(); closeOverlays(); };
@@ -1052,9 +1070,14 @@ document.querySelectorAll('.eng-pill').forEach(b => {
     const cur = getCur();
     if (cur && cur.messages && cur.messages.length > 0) return;
     workEngine = b.dataset.eng;
-    if (workEngine === 'freebuff' && !String(selectedModel || '').startsWith('freebuff/')) {
-      const fbM = modelList.find(x => String(x.id).startsWith('freebuff/'));
-      if (fbM) { selectedModel = fbM.id; updateBadges(); saveAll(); }
+    if (workEngine === 'freebuff') {
+      if (!String(selectedModel || '').startsWith('freebuff/')) {
+        const fbM = modelList.find(x => String(x.id).startsWith('freebuff/'));
+        if (fbM) { selectedModel = fbM.id; updateBadges(); saveAll(); }
+      }
+      fetch('/freebuff_status').then(r => r.json()).then(st => { if (!st.logged_in) openFreebuffModal(); }).catch(() => {});
+    } else if (String(selectedModel || '').startsWith('freebuff/')) {
+      selectedModel = 'auto'; updateBadges(); saveAll();
     }
     ensureClaudeCompatible();
     syncModeLock();
@@ -1304,6 +1327,8 @@ async function sendMessage(overrideText, forceModel) {
           const actualM = ev.actual_model || usedModel;
           assistantMsg.info = `${short(actualM)} · ${costTxt} · ${fmtTok(ev.in_tok)} in / ${fmtTok(ev.out_tok)} out · ${ev.secs}s`;
           if (ev.usage) usage = ev.usage;
+        } else if (ev.type === 'need_login') {
+          if (ev.engine === 'freebuff') openFreebuffModal();
         } else if (ev.type === 'confirm_paid') {
           ev.prompt = rawText;
           assistantMsg.confirmPaid = ev;
@@ -1534,8 +1559,17 @@ async function refreshFreebuffStatus() {
       if (st.login_url) { lnk.href = st.login_url; lnk.style.display = 'inline-block'; }
       else { lnk.style.display = 'none'; }
     }
+    if ($('fbUrlRow')) {
+      $('fbUrlRow').style.display = st.login_url ? 'flex' : 'none';
+      if (st.login_url && $('fbUrlInp').value !== st.login_url) $('fbUrlInp').value = st.login_url;
+    }
     if ($('fbLoginNote')) {
-      $('fbLoginNote').textContent = st.login_error ? st.login_error : (st.login_running ? 'Waiting for login...' : (st.logged_in ? 'Ready' : ''));
+      let note = '';
+      if (st.login_error) note = st.login_error;
+      else if (st.login_running && st.login_url) note = 'Open the link, sign in, then return here (valid ~' + Math.max(1, Math.ceil((st.login_expires_in || 0) / 60)) + ' min).';
+      else if (st.login_running) { const ll = (st.login_log || '').trim().split('\n').filter(Boolean); note = (ll[ll.length - 1] || 'Preparing login...').slice(0, 90); }
+      else if (st.logged_in) note = 'Ready';
+      $('fbLoginNote').textContent = note;
     }
     if (st.term_running) {
       const pr = await fetch('/freebuff_term_poll?offset=' + fbTermOffset);
@@ -1563,8 +1597,13 @@ if ($('fbBtn')) $('fbBtn').onclick = openFreebuffModal;
 if ($('closeFbModal')) $('closeFbModal').onclick = () => { clearInterval(fbPollTimer); closeOverlays(); };
 if ($('fbLoginBtn')) $('fbLoginBtn').onclick = async () => {
   $('fbLoginNote').textContent = 'Starting login...';
-  await fetch('/freebuff_login', {method:'POST'});
+  await fetch('/freebuff_login', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({force: true})});
   setTimeout(refreshFreebuffStatus, 600);
+};
+if ($('fbCopyBtn')) $('fbCopyBtn').onclick = () => {
+  const i = $('fbUrlInp'); i.select();
+  try { navigator.clipboard.writeText(i.value); } catch (e) { document.execCommand('copy'); }
+  showToast('Login link copied');
 };
 if ($('fbStartBtn')) $('fbStartBtn').onclick = async () => {
   fbTermOffset = 0;
@@ -1640,6 +1679,8 @@ async function renderToolsStatus() {
       ['Claude Code CLI', st.claude_cli],
       ['OpenCode CLI', st.opencode_cli],
       ['Freebuff CLI', fbOk],
+      ['Free models (Kilo gateway)', !!(st.free_gateways && st.free_gateways.kilo > 0)],
+      ['Free models (OpenCode Zen)', !!(st.free_gateways && st.free_gateways.opencode_zen > 0)],
       ['Node.js', st.node],
       ['FFmpeg', st.ffmpeg],
       ['Blender 3D', st.blender],
@@ -2130,6 +2171,8 @@ Promise.all([
   renderChatList();
   draw();
   fetch('/skills').then(r => r.json()).then(d => { if (Array.isArray(d)) skillsList = d; }).catch(()=>{});
+}).catch(err => {
+  document.getElementById('log').textContent = 'Could not load models/state (' + (err && err.message || err) + '). Reload the page; if it keeps failing re-open the access link from the notebook output.';
 });
 
 // Real-time multi-tab sync (same browser instant via storage event + copied link via /state_sync rev polling)
@@ -2327,6 +2370,7 @@ class Handler(BaseHTTPRequestHandler):
             for m in ALL_MODELS:
                 pin, pout = get_price(m)
                 prof = get_model_profile(m)
+                meta = FREE_MODEL_META.get(m, {})
                 info.append({
                     "id": m,
                     "provider": get_provider(m),
@@ -2335,6 +2379,9 @@ class Handler(BaseHTTPRequestHandler):
                     "price_in": pin,
                     "price_out": pout,
                     "profile": prof,
+                    "rank": meta.get("rank", free_model_rank(m) if (pin == 0 and pout == 0) else 0),
+                    "ctx": meta.get("ctx", 0),
+                    "label": meta.get("name", ""),
                 })
             self.reply(json.dumps(info))
         elif path == "/state":
@@ -2497,7 +2544,9 @@ setInterval(refresh, 5000);
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             params = urllib.parse.parse_qs(qs)
             code = (params.get("code") or [""])[0]
+            import html as _html
             res = gdrive_exchange_code(code) if code else {"ok": False, "error": "Missing authorization code."}
+            res = {**res, "error": _html.escape(str(res.get("error", "Unknown error"))), "folder_name": _html.escape(str(res.get("folder_name", "")))}
             if res.get("connected"):
                 body = f"<html><body style='background:#0e0f12;color:#86efac;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh'><div><h2>Google Drive Connected ✓</h2><p style='color:#d6dae3'>Folder: <b>{res.get('folder_name','')}</b> · Auto-backup every 2 min.</p><p><a href='/?u={USER_ID}&k={ACCESS_TOKEN}' style='color:#60a5fa'>Back to Adda →</a></p></div></body></html>"
             else:
@@ -2526,11 +2575,17 @@ p{color:#a1a7b3;font-size:14px;line-height:1.5;margin:0 0 18px}
 <p>1-time login (no API key or card needed). After signing in, return to Adda and select <b>Work → Freebuff</b>.</p>
 <div id="st" class="wait">Checking Freebuff login status...</div>
 <a id="lnk" class="btn" href="#" target="_blank" rel="noopener" style="display:none">Open Freebuff Login ↗</a>
+<div id="urlbox" style="display:none;margin-top:10px"><input id="urlinp" readonly style="width:100%;box-sizing:border-box;padding:9px 10px;border-radius:9px;border:1px solid #323846;background:#0e1015;color:#93c5fd;font-size:11.5px" onclick="this.select()"><button class="btn sec" style="margin-top:6px" onclick="copyUrl()">Copy link</button></div>
 <pre id="fblog" style="display:none;margin-top:10px;padding:8px;border-radius:8px;background:#0e1015;color:#9aa0a6;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:130px;overflow:auto"></pre>
 <button class="btn sec" onclick="startLogin()">Refresh / Restart Login Link</button>
 </div>
 <script>
 const K = new URLSearchParams(location.search).get('k') || '__TOKEN__';
+let autoTried = false;
+function copyUrl(){
+  const i = document.getElementById('urlinp'); i.select();
+  try { navigator.clipboard.writeText(i.value); } catch(e){ document.execCommand('copy'); }
+}
 async function startLogin(){
   const st = document.getElementById('st');
   st.className = 'wait';
@@ -2560,19 +2615,25 @@ async function poll(){
       st.className = 'ok';
       st.textContent = 'Connected ✓ — Freebuff is ready in Adda (Work → Freebuff).';
       lnk.style.display = 'none';
+      document.getElementById('urlbox').style.display = 'none';
       lg.style.display = 'none';
       return;
     }
     if (d.login_url){
       st.className = 'wait';
-      st.textContent = 'Tap the button below to complete your 1-time Freebuff login:';
+      const mins = d.login_expires_in ? Math.ceil(d.login_expires_in / 60) : 0;
+      st.textContent = 'Tap the button below, sign in, then come back — this page updates by itself.' + (mins ? ' (link valid ~' + mins + ' min)' : '');
       lnk.href = d.login_url;
       lnk.style.display = 'inline-flex';
+      document.getElementById('urlbox').style.display = 'block';
+      const ui = document.getElementById('urlinp'); if (ui.value !== d.login_url) ui.value = d.login_url;
       lg.style.display = 'none';
     } else if (d.login_error){
       st.className = 'wait';
       st.textContent = d.login_error;
       lnk.style.display = 'none';
+      document.getElementById('urlbox').style.display = 'none';
+      if (!autoTried && !d.login_running){ autoTried = true; startLogin(); }
     } else {
       st.className = 'wait';
       st.textContent = d.login_running ? 'Generating Freebuff login link...' : 'No login link yet — tap Refresh / Restart Login Link below.';
@@ -2718,7 +2779,8 @@ setInterval(poll, 1600);
             self.reply('{"error":"Invalid JSON request"}', code=400)
             return
 
-        if self.path == "/upload_file":
+        _pp = self.path.split("?", 1)[0]
+        if _pp == "/upload_file":
             raw_name = os.path.basename(q.get("name", "upload.bin")) or "upload.bin"
             raw_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
             data_url = q.get("data", "")
@@ -2730,7 +2792,7 @@ setInterval(poll, 1600);
             self.reply(json.dumps({"name": raw_name, "path": os.path.relpath(fp, WORKDIR), "full_path": fp, "size": len(raw_bytes)}))
             return
 
-        if self.path == "/delete_file":
+        if _pp == "/delete_file":
             fp = resolve_ws_path(q.get("path", ""))
             _ws = os.path.abspath(WORKDIR)
             if os.path.commonpath([_ws, fp]) == _ws and os.path.isfile(fp) and os.path.basename(fp) not in SECRET_FILES:
@@ -2738,7 +2800,6 @@ setInterval(poll, 1600);
             self.reply('{"ok":true}')
             return
 
-        _pp = self.path.split("?", 1)[0]
         if _pp == "/gdrive_connect_colab":
             self.reply(json.dumps(gdrive_connect_colab(), ensure_ascii=False))
             return
@@ -2760,16 +2821,16 @@ setInterval(poll, 1600);
         if self.path.split("?", 1)[0] == "/freebuff_login":
             self.reply(json.dumps(start_freebuff_login(force=bool(q.get('force'))), ensure_ascii=False))
             return
-        if self.path == "/freebuff_term_start":
+        if _pp == "/freebuff_term_start":
             self.reply(json.dumps(fb_term_start(WORKDIR), ensure_ascii=False))
             return
-        if self.path == "/freebuff_term_send":
+        if _pp == "/freebuff_term_send":
             self.reply(json.dumps(fb_term_send(q.get("text", "")), ensure_ascii=False))
             return
-        if self.path == "/freebuff_term_stop":
+        if _pp == "/freebuff_term_stop":
             self.reply(json.dumps(fb_term_stop(), ensure_ascii=False))
             return
-        if self.path == "/transcribe":
+        if _pp == "/transcribe":
             import tempfile
             data_url = q.get("audio", "")
             b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
@@ -2812,7 +2873,7 @@ setInterval(poll, 1600);
                     pass
             return
 
-        if self.path == "/state":
+        if _pp == "/state":
             st = load_state()
             if "chats" in q:
                 st["chats"] = q["chats"][:60]
@@ -2826,7 +2887,7 @@ setInterval(poll, 1600);
             self.reply(json.dumps({"ok": True, "rev": st.get("rev", STATE_REV["v"])}))
             return
 
-        if self.path == "/chat_stop":
+        if _pp == "/chat_stop":
             jid = q.get("job_id", "")
             with JOBS_LOCK:
                 if jid in JOBS:
@@ -2834,7 +2895,7 @@ setInterval(poll, 1600);
             self.reply('{"ok":true}')
             return
 
-        if self.path != "/chat_start":
+        if _pp != "/chat_start":
             self.reply('{"error":"Not found"}', code=404)
             return
 
@@ -2917,45 +2978,50 @@ setInterval(poll, 1600);
                 finish_reason = ""
                 actual_model = full_model
 
+                free_tried = {full_model}
+                def _is_limit_err(err):
+                    low_e = str(err).lower()
+                    return any(k in low_e for k in ("429", "rate limit", "rate-limit", "freeusagelimit", "too many requests", "temporarily", "overloaded", "503", "502", "504", "timed out", "timeout", "connection error", "capacity"))
+
                 def handle_opencode_fallback(err):
+                    """Free-tier failover: OpenCode CLI first, then other $0 frontier models (OpenCode Zen + Kilo). Never silently spends paid quota."""
                     nonlocal api_client, real_model, actual_model
-                    if full_model.startswith("opencode/") and ("429" in str(err) or "FreeUsageLimitError" in str(err)):
-                        if OPENCODE_BIN:
-                            emit({"type": "status", "text": "OpenCode 429 · Trying free CLI..."})
-                            cli_out = run_opencode_cli(full_model, messages)
-                            if cli_out:
-                                emit({"type": "token", "text": cli_out})
-                                return "cli_done"
-                        tried = 0
-                        for alt in OPENCODE_MODELS:
-                            if alt != full_model and tried < 2:
-                                tried += 1
-                                emit({"type": "status", "text": f"Trying free {alt.split('/')[-1]}..."})
-                                try:
-                                    oc_cli, oc_real = get_client_for_model(alt, st["cfg"])
-                                    r_test, _ = call_llm(oc_cli, oc_real, alt, messages, raw_temp, mode, stream=False, effort=effort)
-                                    txt = r_test.choices[0].message.content or ""
-                                    if txt:
-                                        emit({"type": "tool", "label": f"↻ Switched to free {alt.split('/')[-1]} ($0)", "output": "Primary OpenCode free model hit 429; used another $0 OpenCode free model."})
-                                        emit({"type": "token", "text": txt})
-                                        actual_model = alt
-                                        return "cli_done"
-                                except Exception:
-                                    continue
-                        # NEVER spend paid quota without explicit user permission
-                        if not MODELS:
-                            emit({"type": "error", "error": "OpenCode Free hit 429 rate limit and no paid Kaggle models are configured on this runtime."})
-                            return "need_permission"
-                        fb = MODELS[0]
-                        pin, pout = get_price(fb)
-                        emit({
-                            "type": "confirm_paid",
-                            "fallback_model": fb,
-                            "price_in": pin,
-                            "price_out": pout,
-                        })
+                    if not (str(actual_model).startswith(("opencode/", "kilo/")) and _is_limit_err(err)):
+                        return None
+                    if str(actual_model).startswith("opencode/") and OPENCODE_BIN and "opencode_cli" not in free_tried:
+                        free_tried.add("opencode_cli")
+                        emit({"type": "status", "text": "Free API limit hit · trying OpenCode CLI route..."})
+                        cli_out = run_opencode_cli(actual_model, messages)
+                        if cli_out:
+                            emit({"type": "token", "text": cli_out})
+                            return "cli_done"
+                    for alt in FREE_GATEWAY_MODELS:
+                        if alt in free_tried:
+                            continue
+                        if len(free_tried) > 7:
+                            break
+                        free_tried.add(alt)
+                        try:
+                            alt_cli, alt_real = get_client_for_model(alt, st["cfg"])
+                        except Exception:
+                            continue
+                        api_client, real_model, actual_model = alt_cli, alt_real, alt
+                        emit({"type": "tool", "label": f"↻ Switched to free {alt.split('/', 1)[-1]} ($0)", "kind": "step", "output": "The previous free model was rate-limited / unavailable; continuing on another $0 frontier model."})
+                        emit({"type": "status", "text": f"Free model {alt.split('/', 1)[-1]}..."})
+                        return "switched"
+                    # NEVER spend paid quota without explicit user permission
+                    if not MODELS:
+                        emit({"type": "error", "error": "All free models are rate-limited right now (OpenCode Zen + Kilo). Wait a minute and retry, or log in to Freebuff / add a local GPU model."})
                         return "need_permission"
-                    return None
+                    fb = MODELS[0]
+                    pin, pout = get_price(fb)
+                    emit({
+                        "type": "confirm_paid",
+                        "fallback_model": fb,
+                        "price_in": pin,
+                        "price_out": pout,
+                    })
+                    return "need_permission"
 
                 work_engine = q.get("engine", "native")
                 if (mode == "work" and work_engine == "freebuff") or str(full_model).startswith("freebuff/"):
@@ -2977,10 +3043,24 @@ setInterval(poll, 1600);
                         out_tok = max(len(cli_res) // 4, 1)
                         mode = "cli_finished"
                     elif cli_err == "FREEBUFF_NOT_LOGGED_IN":
-                        emit({"type": "error", "error": "Freebuff login required. Open Link #2 (Freebuff 1-Tap Login) printed in your notebook cell output to sign in once, then send your task again."})
+                        try:
+                            start_freebuff_login()
+                        except Exception:
+                            pass
+                        emit({"type": "need_login", "engine": "freebuff"})
+                        emit({"type": "error", "error": "Freebuff login required — the login window just opened in Adda (or use Link #2 printed in the notebook). Sign in once, then send your task again."})
                         mode = "cli_finished"
                     else:
-                        emit({"type": "tool", "label": f"↻ {cli_err}", "kind": "step", "output": "Continuing seamlessly with Native Agent."})
+                        emit({"type": "tool", "label": f"↻ {cli_err}", "kind": "step", "output": "Continuing with a free Native Agent model."})
+                        if str(full_model).startswith("freebuff/"):
+                            _alt_fb = next(iter(FREE_GATEWAY_MODELS), None)
+                            if _alt_fb:
+                                api_client, real_model = get_client_for_model(_alt_fb, st["cfg"])
+                                actual_model = _alt_fb
+                                free_tried.add(_alt_fb)
+                            else:
+                                emit({"type": "error", "error": f"Freebuff failed ({cli_err}) and no free fallback model is available."})
+                                mode = "cli_finished"
                 elif mode == "work" and work_engine in ("opencode", "claude"):
                     last_user_text = ""
                     for _m in reversed(messages):
@@ -3051,6 +3131,8 @@ setInterval(poll, 1600);
                             fb_res = handle_opencode_fallback(te)
                             if fb_res in ("cli_done", "need_permission"):
                                 break
+                            if fb_res == "switched":
+                                continue
                             if use_native_tools and any(k in str(te).lower() for k in ("tool", "function", "unsupported", "not supported")):
                                 use_native_tools = False
                                 messages.append({"role": "system", "content": "Native function tools unavailable for this endpoint. To write files, output <work_write path=\"outputs/filename.ext\">FULL_CONTENT</work_write> and to run bash, output <work_bash>COMMAND</work_bash>."})
@@ -3139,6 +3221,8 @@ setInterval(poll, 1600);
                                 relp = os.path.relpath(fp, WORKDIR)
                                 emit({"type": "file", "path": relp, "name": os.path.basename(fp)})
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                    else:
+                        emit({"type": "token", "text": "\n\n_Reached the 25-step limit for one turn — send “continue” to keep going._"})
                 else:
                     chat_cont = 0
                     while chat_cont <= 6 and not is_stopped():
@@ -3150,6 +3234,8 @@ setInterval(poll, 1600);
                             if fb_res in ("cli_done", "need_permission"):
                                 stream = None
                                 break
+                            elif fb_res == "switched":
+                                continue
                             else:
                                 raise
 
@@ -3185,7 +3271,14 @@ setInterval(poll, 1600);
                                 MODEL_UNSUPPORTED_PARAMS.setdefault(actual_model, set()).add("temperature")
                                 continue
                             elif out_chars == 0:
+                                fb_res = handle_opencode_fallback(se)
+                                if fb_res == "switched":
+                                    continue
+                                if fb_res in ("cli_done", "need_permission"):
+                                    break
                                 raise
+                            else:
+                                emit({"type": "status", "text": "Stream interrupted — partial answer kept."})
                         if out_tok == 0 and out_chars > 0:
                             in_tok += max(sum(len(str(m.get("content", ""))) for m in messages) // 4, 1)
                             out_tok += max(out_chars // 4, 1)
@@ -3268,6 +3361,23 @@ print(f"  1) Adda GUI (Access):\n     {magic_url}", flush=True)
 print(f"  2) Freebuff ({_fb_tag}):\n     {fb_auth_url}", flush=True)
 print(f"  3) Google Drive ({_gd_tag}):\n     {gd_auth_url}", flush=True)
 print("=" * 68, flush=True)
+def _announce_fb_link():
+    for _ in range(160):
+        try:
+            _st = get_freebuff_status()
+        except Exception:
+            return
+        if _st["logged_in"]:
+            return
+        if _st["login_url"]:
+            print("  ↳ Freebuff direct login link (open in any browser, sign in once — page 2 above also shows it):\n     " + _st["login_url"], flush=True)
+            return
+        if _st["login_error"] and not _st["login_running"]:
+            print("  ⚠ Freebuff: " + _st["login_error"], flush=True)
+            return
+        time.sleep(1.5)
+if INSTALL_FREEBUFF and not is_freebuff_logged_in():
+    threading.Thread(target=_announce_fb_link, daemon=True).start()
 if GPU_INFO.get("available"):
     print(f"GPU: {GPU_INFO['count']}x {GPU_INFO['name']} ({GPU_INFO['total_vram_mb']/1024:.1f} GB) · Local model: {GPU_INFO['model']} (ready={GPU_INFO['ready']})", flush=True)
 # Built-in keep-alive: check the public link every minute, rebuild the tunnel if it dies.
