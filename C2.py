@@ -43,9 +43,6 @@ PAGE = PAGE_HEAD + r"""</head>
       <button class="dock-util-pill" id="skillBtn" type="button" title="Select active skill (/skill)">
         <span>Skill</span>
       </button>
-      <button class="dock-util-pill" id="fbBtn" type="button" title="Freebuff (1-click login &amp; interactive TUI)">
-        <span>Freebuff</span>
-      </button>
     </div>
     <div class="engine-pills" id="enginePills">
       <button class="eng-pill" data-eng="freebuff">Freebuff</button>
@@ -256,6 +253,7 @@ PAGE = PAGE_HEAD + r"""</head>
     <div class="tab-row" style="margin-bottom:0">
       <button class="tab-btn active" id="tabOut">Outputs</button>
       <button class="tab-btn" id="tabIn">Inputs</button>
+      <button class="tab-btn" id="tabDrive">Drive</button>
     </div>
     <div class="files-toolbar">
       <input class="files-search" id="filesSearch" type="search" placeholder="Search by name or folder...">
@@ -1054,6 +1052,10 @@ document.querySelectorAll('.eng-pill').forEach(b => {
     const cur = getCur();
     if (cur && cur.messages && cur.messages.length > 0) return;
     workEngine = b.dataset.eng;
+    if (workEngine === 'freebuff' && !String(selectedModel || '').startsWith('freebuff/')) {
+      const fbM = modelList.find(x => String(x.id).startsWith('freebuff/'));
+      if (fbM) { selectedModel = fbM.id; updateBadges(); saveAll(); }
+    }
     ensureClaudeCompatible();
     syncModeLock();
   };
@@ -1920,6 +1922,76 @@ $('navFiles').onclick = () => { openOverlay('filesModal'); renderFilesModal(); }
 $('closeFiles').onclick = closeOverlays;
 $('tabOut').onclick = () => { activeStorageTab = 'outputs'; renderFilesModal(); };
 $('tabIn').onclick = () => { activeStorageTab = 'inputs'; renderFilesModal(); };
+if ($('tabDrive')) $('tabDrive').onclick = () => { activeStorageTab = 'drive'; renderDriveFilesModal(); };
+async function renderDriveFilesModal() {
+  $('tabOut').classList.remove('active');
+  $('tabIn').classList.remove('active');
+  if ($('tabDrive')) $('tabDrive').classList.add('active');
+  if ($('filesDropZone')) $('filesDropZone').style.display = 'none';
+  const act = $('filesActions');
+  act.replaceChildren();
+  const syncB = el('button', 'f-act', '↻ Sync Now');
+  syncB.style.padding = '7px 12px';
+  syncB.onclick = async () => {
+    showToast('Syncing to Google Drive...');
+    const r = await fetch('/gdrive_sync_now', {method:'POST'});
+    const d = await r.json();
+    showToast(d.ok ? ('Synced ' + d.synced + ' file(s) to ' + d.folder_name) : (d.error || 'Sync failed'));
+    renderDriveFilesModal();
+  };
+  const authA = el('a', 'f-act', 'Drive Link');
+  authA.href = '/gdrive_auth';
+  authA.target = '_blank';
+  authA.style.padding = '7px 12px';
+  act.append(syncB, authA);
+  const list = $('filesList');
+  list.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:12px 4px">Loading Drive folder...</div>';
+  try {
+    const r = await fetch('/gdrive_files');
+    const d = await r.json();
+    if (!d.ok) {
+      list.innerHTML = `<div style="color:var(--muted);font-size:13px;padding:18px 6px;text-align:center">Google Drive not connected yet.<br><a href="/gdrive_auth" target="_blank" style="color:#60a5fa">Open 1-Click Drive Connect ↗</a></div>`;
+      return;
+    }
+    if ($('filesSummary')) $('filesSummary').innerHTML = `<span>Folder: <b>${escHtml(d.folder_name || '')}</b></span><span><b>${(d.files||[]).length}</b> file(s)</span>`;
+    list.replaceChildren();
+    if (!(d.files || []).length) {
+      list.innerHTML = '<div style="color:var(--muted);font-size:13px;padding:18px 6px;text-align:center">Drive folder is empty. Click Sync Now to back up.</div>';
+      return;
+    }
+    for (const f of d.files) {
+      const card = el('div', 'f-card');
+      const top = el('div', 'f-card-top');
+      const [tLabel, tCls] = fileTypeTag(f.name);
+      top.append(el('div', 'f-badge-lg ' + tCls, tLabel));
+      const info = el('div', 'f-card-info');
+      info.append(el('div', 'f-card-name', f.name), el('div', 'f-card-meta', fmtSize(f.size || 0) + ' · ' + f.rel));
+      top.append(info);
+      const actions = el('div', 'f-card-actions');
+      const impB = el('button', 'f-act', 'Import → inputs/');
+      impB.onclick = async () => {
+        const ir = await fetch('/gdrive_import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id: f.id, name: f.name})});
+        const idata = await ir.json();
+        showToast(idata.ok ? ('Imported to ' + idata.rel) : (idata.error || 'Import failed'));
+      };
+      const useB = el('button', 'f-act', 'Import & Use');
+      useB.onclick = async () => {
+        const ir = await fetch('/gdrive_import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id: f.id, name: f.name})});
+        const idata = await ir.json();
+        if (idata.ok) {
+          $('t').value += ($('t').value ? '\n' : '') + 'Use file: ' + idata.full_path;
+          resizeInput(); closeOverlays(); $('t').focus();
+        } else showToast(idata.error || 'Import failed');
+      };
+      actions.append(impB, useB);
+      card.append(top, actions);
+      list.append(card);
+    }
+  } catch (e) {
+    list.innerHTML = '<div style="color:var(--red);padding:12px">Failed to load Drive files.</div>';
+  }
+}
+
 $('bulkInput').onchange = async e => {
   if (!e.target.files || !e.target.files.length) return;
   for (const f of Array.from(e.target.files)) {
@@ -2283,6 +2355,77 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(json.dumps(list_installed_skills(), ensure_ascii=False))
         elif path == "/tools_status":
             self.reply(json.dumps(get_tools_status()))
+        elif path == "/gdrive_auth":
+            page = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Google Drive Connect</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e0f12;color:#ececf1;font-family:system-ui,-apple-system,sans-serif;padding:20px;box-sizing:border-box}
+.card{width:100%;max-width:460px;background:#16181d;border:1px solid #2b2f3a;border-radius:16px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+h1{font-size:20px;margin:0 0 8px}
+p{color:#a1a7b3;font-size:13.5px;line-height:1.5;margin:0 0 14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;width:100%;box-sizing:border-box;padding:11px 16px;border-radius:10px;border:1px solid #3b82f6;background:#2563eb;color:#fff;font-weight:600;font-size:14px;cursor:pointer;margin-top:8px}
+.btn.sec{background:#1f232b;border-color:#323846;color:#d6dae3}
+.inp{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #323846;background:#0e1015;color:#ececf1;font-size:13px;margin-top:6px}
+.ok{background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.35);color:#86efac;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:12px}
+.wait{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);color:#fcd34d;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:12px}
+</style></head><body><div class="card">
+<h1>Google Drive Connect &amp; Auto-Backup</h1>
+<p>Connect once to create a new auto-numbered session folder (e.g. <b>Adda (1) 2026-12-18 16-30</b>) and back up all inputs, outputs &amp; chats every <b>2 minutes</b>.</p>
+<div id="st" class="wait">Checking status...</div>
+<button id="colabBtn" class="btn" onclick="connectColab()" style="display:none">1-Click Mount Google Drive (Colab)</button>
+<div id="tokBox" style="margin-top:12px">
+  <label style="font-size:12px;color:#9aa0a6">Drive OAuth Access Token (for Kaggle / API mode):</label>
+  <input id="tokInp" class="inp" type="password" placeholder="Paste ya29... Google Drive access token">
+  <button class="btn sec" onclick="connectToken()">Connect with Access Token</button>
+</div>
+<button id="syncBtn" class="btn sec" onclick="syncNow()" style="display:none">Sync Now</button>
+</div>
+<script>
+const K = new URLSearchParams(location.search).get('k') || '';
+async function refresh(){
+  const r = await fetch('/gdrive_status?k=' + encodeURIComponent(K));
+  const d = await r.json();
+  const st = document.getElementById('st');
+  document.getElementById('colabBtn').style.display = d.env === 'colab' ? 'inline-flex' : 'none';
+  document.getElementById('syncBtn').style.display = d.connected ? 'inline-flex' : 'none';
+  if (d.connected){
+    const ago = d.last_sync ? (' · Last sync: ' + new Date(d.last_sync * 1000).toLocaleTimeString()) : '';
+    st.className = 'ok';
+    st.textContent = 'Connected ✓ · Folder: ' + d.folder_name + ago;
+  } else if (d.last_error){
+    st.className = 'wait';
+    st.textContent = d.last_error;
+  } else {
+    st.className = 'wait';
+    st.textContent = d.env === 'colab' ? 'Click below to mount Google Drive.' : 'Paste your Google Drive OAuth access token to connect.';
+  }
+}
+async function connectColab(){
+  document.getElementById('st').textContent = 'Mounting Google Drive... check Colab prompt if shown.';
+  await fetch('/gdrive_connect_colab?k=' + encodeURIComponent(K), {method:'POST'});
+  refresh();
+}
+async function connectToken(){
+  const token = document.getElementById('tokInp').value.trim();
+  if (!token) return;
+  document.getElementById('st').textContent = 'Connecting to Google Drive...';
+  await fetch('/gdrive_connect_token?k=' + encodeURIComponent(K), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
+  refresh();
+}
+async function syncNow(){
+  document.getElementById('st').textContent = 'Syncing files to Drive...';
+  await fetch('/gdrive_sync_now?k=' + encodeURIComponent(K), {method:'POST'});
+  refresh();
+}
+refresh();
+setInterval(refresh, 5000);
+</script></body></html>"""
+            _hdrs = [("Set-Cookie", f"adda_auth={ACCESS_TOKEN}; Path=/; Max-Age=2592000; SameSite=Lax")] if qtok else None
+            self.reply(page, "text/html; charset=utf-8", 200, _hdrs)
+        elif path == "/gdrive_status":
+            self.reply(json.dumps(gdrive_status(), ensure_ascii=False))
+        elif path == "/gdrive_files":
+            self.reply(json.dumps(gdrive_list_files(), ensure_ascii=False))
         elif path == "/freebuff_auth":
             if not is_freebuff_logged_in():
                 try:
@@ -2490,6 +2633,19 @@ setInterval(poll, 1600);
             self.reply('{"ok":true}')
             return
 
+        _pp = self.path.split("?", 1)[0]
+        if _pp == "/gdrive_connect_colab":
+            self.reply(json.dumps(gdrive_connect_colab(), ensure_ascii=False))
+            return
+        if _pp == "/gdrive_connect_token":
+            self.reply(json.dumps(gdrive_connect_token(q.get("token", "")), ensure_ascii=False))
+            return
+        if _pp == "/gdrive_sync_now":
+            self.reply(json.dumps(gdrive_sync_now(), ensure_ascii=False))
+            return
+        if _pp == "/gdrive_import":
+            self.reply(json.dumps(gdrive_import_file(q.get("id", ""), q.get("name", "")), ensure_ascii=False))
+            return
         if self.path.split("?", 1)[0] == "/freebuff_login":
             self.reply(json.dumps(start_freebuff_login(), ensure_ascii=False))
             return
@@ -2691,7 +2847,7 @@ setInterval(poll, 1600);
                     return None
 
                 work_engine = q.get("engine", "native")
-                if mode == "work" and work_engine == "freebuff":
+                if (mode == "work" and work_engine == "freebuff") or str(full_model).startswith("freebuff/"):
                     last_user_text = ""
                     for _m in reversed(messages):
                         if _m.get("role") == "user":
@@ -2704,6 +2860,8 @@ setInterval(poll, 1600);
                     fb_prompt = ((extra_sys + "\n\n") if extra_sys else "") + last_user_text
                     cli_res, cli_err = run_freebuff_bridge(fb_prompt, emit, is_stopped, cwd=WORKDIR)
                     if cli_res is not None:
+                        if not str(actual_model).startswith("freebuff/"):
+                            actual_model = "freebuff/auto-free"
                         in_tok = max(len(fb_prompt) // 4, 1)
                         out_tok = max(len(cli_res) // 4, 1)
                         mode = "cli_finished"
@@ -2983,51 +3141,21 @@ for _t_try in range(1, 4):
         time.sleep(2.5)
 if not url:
     raise RuntimeError("Failed to open public tunnel after 3 attempts. Re-run Part 2.")
-_log_rt(f"✓ Public tunnel live: {url}")
 magic_url = f"{url.rstrip('/')}/?u={USER_ID}&k={ACCESS_TOKEN}"
+fb_auth_url = f"{url.rstrip('/')}/freebuff_auth?k={ACCESS_TOKEN}"
+gd_auth_url = f"{url.rstrip('/')}/gdrive_auth?k={ACCESS_TOKEN}"
+if INSTALL_FREEBUFF and not is_freebuff_logged_in():
+    try:
+        start_freebuff_login()
+    except Exception:
+        pass
+_fb_tag = "Logged in ✓" if is_freebuff_logged_in() else "1-Tap Login"
+_gd_tag = f"Connected ✓ ({GDRIVE_STATE['folder_name']})" if GDRIVE_STATE.get("connected") else "1-Click Connect & 2-Min Backup"
 print("=" * 68, flush=True)
-print("1-Tap User Link (Real-time Multi-Tab Sync):", magic_url, flush=True)
-print("-" * 68, flush=True)
-print("Freebuff Login (Separate Link):", flush=True)
-if is_freebuff_logged_in():
-    print("  Status: Logged in ✓ (Ready in Work → Freebuff)", flush=True)
-else:
-    if INSTALL_FREEBUFF:
-        try:
-            start_freebuff_login()
-            _fb_wait = time.time() + 4.0
-            while time.time() < _fb_wait:
-                _fst = get_freebuff_status()
-                if _fst.get("logged_in") or _fst.get("login_url") or _fst.get("login_error"):
-                    break
-                time.sleep(0.4)
-        except Exception:
-            pass
-    _fst = get_freebuff_status()
-    if _fst.get("logged_in"):
-        print("  Status: Logged in ✓ (Ready in Work → Freebuff)", flush=True)
-    else:
-        if _fst.get("login_url"):
-            print("  Direct Freebuff OAuth:", _fst["login_url"], flush=True)
-        print("  1-Click Freebuff Auth Page:", f"{url.rstrip('/')}/freebuff_auth?k={ACCESS_TOKEN}", flush=True)
-        if not _fst.get("login_url"):
-            def _fb_url_watcher():
-                _end = time.time() + 60.0
-                while time.time() < _end:
-                    time.sleep(1.5)
-                    _s = get_freebuff_status()
-                    if _s.get("logged_in"):
-                        _log_rt("✓ Freebuff login completed!")
-                        return
-                    if _s.get("login_url"):
-                        _log_rt("🔑 Freebuff Direct OAuth Link Ready: " + _s["login_url"])
-                        return
-            threading.Thread(target=_fb_url_watcher, daemon=True).start()
+print(f"  1) Adda GUI (Access):\n     {magic_url}", flush=True)
+print(f"  2) Freebuff ({_fb_tag}):\n     {fb_auth_url}", flush=True)
+print(f"  3) Google Drive ({_gd_tag}):\n     {gd_auth_url}", flush=True)
 print("=" * 68, flush=True)
-print("User ID:", USER_ID, flush=True)
-print("Manual Key (if ever asked):", ACCESS_TOKEN, flush=True)
-print("History & State file:", STATE_FILE, flush=True)
-print("OpenCode Free models loaded:", len(OPENCODE_MODELS), flush=True)
 if GPU_INFO.get("available"):
     print(f"GPU: {GPU_INFO['count']}x {GPU_INFO['name']} ({GPU_INFO['total_vram_mb']/1024:.1f} GB) · Local model: {GPU_INFO['model']} (ready={GPU_INFO['ready']})", flush=True)
 # Built-in keep-alive: check the public link every minute, rebuild the tunnel if it dies.

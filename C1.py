@@ -19,7 +19,7 @@ except ImportError:
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
 
-import base64, json, os, re, secrets, shutil, subprocess as sp, threading, time, urllib.request
+import base64, json, os, re, secrets, shutil, subprocess as sp, threading, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -856,74 +856,192 @@ def fb_term_stop():
             pass
     return {"ok": True}
 
-# ===================== FREEBUFF NATIVE GUI BRIDGE (CLEAN CHAT, NO RAW TUI) =====================
-FB_BRIDGE = {"proc": None, "fd": None, "buf": "", "running": False, "lock": threading.Lock(), "turn_lock": threading.Lock()}
-_FB_ANSI_CSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
-_FB_ANSI_OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
-_FB_CHROME_RE = re.compile(
+
+# ===================== FREEBUFF REAL VT100 SCREEN BUFFER & BRIDGE =====================
+FB_BRIDGE = {"proc": None, "fd": None, "screen": None, "running": False, "lock": threading.Lock(), "turn_lock": threading.Lock()}
+_FB_CHROME_LINE_RE = re.compile(
     r'(?:Session active|hours? remaining|day streak|End session|'
     r'Enter a coding task|/ for commands|Type prompt or|\bctrl\+[a-z]\b|'
+    r'Every streak day earns XP|May use data for AI training|'
     r'Freebuff v?\d|Welcome to Freebuff|left\s*[·•]\s*[\d.]+K|\(\d+%\)|'
-    r'^[\s─│┌┐└┘├┤┬┴┼╭╮╰╯═║▀▄█▌▐░▒▓■□▪▫△▽▲▼◆◇●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏•·|/\\\-_=+*]+$)',
+    r'(?:working\s*\.?\s*){2,}|'
+    r'^[\s─│┌┐└┘├┤┬┴┼╭╮╰╯═║▀▄█▌▐░▒▓■□▪▫△▽▲▼◆◇●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏•·|/\\\-_=+*×?>$🎁]+$)',
     re.I
 )
 _FB_TS_RE = re.compile(r'\[\d{1,2}:\d{2}\s*(?:AM|PM)\]', re.I)
 
-def _fb_strip_tui(raw: str) -> str:
-    if not raw:
-        return ""
-    s = _FB_ANSI_OSC.sub("", raw)
-    s = _FB_ANSI_CSI.sub("\n", s)
-    s = s.replace("\r\n", "\n").replace("\r", "\n")
-    # Remove box drawing & block art glyphs that leak inline
-    s = re.sub(r'[─│┌┐└┘├┤┬┴┼╭╮╰╯═║▀▄█▌▐░▒▓■□▪▫△▽▲▼◆◇●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+', ' ', s)
-    lines = []
-    for ln in s.split("\n"):
-        ln = re.sub(r'[ \t]{2,}', ' ', ln).strip()
+class _MiniVTScreen:
+    """Lightweight pure-Python VT100 screen grid so TUI redraws NEVER duplicate text."""
+    def __init__(self, rows=50, cols=160):
+        self.rows = rows
+        self.cols = cols
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.r = 0
+        self.c = 0
+        self._esc_buf = ""
+        self._in_esc = False
+        self._in_osc = False
+
+    def _scroll(self):
+        self.grid.pop(0)
+        self.grid.append([" "] * self.cols)
+        self.r = self.rows - 1
+
+    def _newline(self):
+        self.r += 1
+        if self.r >= self.rows:
+            self._scroll()
+
+    def _clear_line(self, mode=0):
+        row = self.grid[self.r]
+        if mode == 2:
+            self.grid[self.r] = [" "] * self.cols
+        elif mode == 1:
+            for i in range(0, min(self.c + 1, self.cols)):
+                row[i] = " "
+        else:
+            for i in range(max(0, self.c), self.cols):
+                row[i] = " "
+
+    def _clear_screen(self, mode=2):
+        if mode == 2 or mode == 3:
+            self.grid = [[" "] * self.cols for _ in range(self.rows)]
+            self.r = 0
+            self.c = 0
+        elif mode == 0:
+            self._clear_line(0)
+            for rr in range(self.r + 1, self.rows):
+                self.grid[rr] = [" "] * self.cols
+        elif mode == 1:
+            self._clear_line(1)
+            for rr in range(0, self.r):
+                self.grid[rr] = [" "] * self.cols
+
+    def _handle_csi(self, body, final):
+        nums = []
+        clean_b = body.lstrip("?><=")
+        if clean_b:
+            for p in clean_b.split(";"):
+                nums.append(int(p) if p.isdigit() else 0)
+        n1 = nums[0] if nums else 0
+        if final in ("H", "f"):
+            rr = (nums[0] if len(nums) >= 1 and nums[0] > 0 else 1) - 1
+            cc = (nums[1] if len(nums) >= 2 and nums[1] > 0 else 1) - 1
+            self.r = max(0, min(self.rows - 1, rr))
+            self.c = max(0, min(self.cols - 1, cc))
+        elif final == "A":
+            self.r = max(0, self.r - max(1, n1))
+        elif final == "B":
+            self.r = min(self.rows - 1, self.r + max(1, n1))
+        elif final == "C":
+            self.c = min(self.cols - 1, self.c + max(1, n1))
+        elif final == "D":
+            self.c = max(0, self.c - max(1, n1))
+        elif final == "G":
+            self.c = max(0, min(self.cols - 1, max(1, n1) - 1))
+        elif final == "K":
+            self._clear_line(n1)
+        elif final == "J":
+            self._clear_screen(n1)
+
+    def feed(self, text: str):
+        for ch in text:
+            if self._in_osc:
+                if ch == "\x07":
+                    self._in_osc = False
+                elif ch == "\\x1b":
+                    self._in_osc = False
+                continue
+            if self._in_esc:
+                if not self._esc_buf and ch == "]":
+                    self._in_osc = True
+                    self._in_esc = False
+                    self._esc_buf = ""
+                    continue
+                if not self._esc_buf and ch == "[":
+                    self._esc_buf = "["
+                    continue
+                if self._esc_buf.startswith("["):
+                    self._esc_buf += ch
+                    if "@" <= ch <= "~":
+                        self._handle_csi(self._esc_buf[1:-1], ch)
+                        self._in_esc = False
+                        self._esc_buf = ""
+                    elif len(self._esc_buf) > 40:
+                        self._in_esc = False
+                        self._esc_buf = ""
+                    continue
+                self._in_esc = False
+                self._esc_buf = ""
+                continue
+            if ch == "\x1b":
+                self._in_esc = True
+                self._esc_buf = ""
+            elif ch == "\r":
+                self.c = 0
+            elif ch == "\n":
+                self._newline()
+                self.c = 0
+            elif ch == "\b":
+                self.c = max(0, self.c - 1)
+            elif ch == "\t":
+                self.c = min(self.cols - 1, ((self.c // 8) + 1) * 8)
+            elif ord(ch) >= 32:
+                if self.c >= self.cols:
+                    self._newline()
+                    self.c = 0
+                self.grid[self.r][self.c] = ch
+                self.c += 1
+
+    def get_lines(self):
+        out = []
+        for row in self.grid:
+            ln = "".join(row).rstrip()
+            if ln:
+                out.append(ln)
+        return out
+
+def _fb_clean_lines(raw_lines, prompt_text=""):
+    p_flat = re.sub(r'\s+', ' ', (prompt_text or "").strip()).lower()
+    p_head = p_flat[:24]
+    cleaned = []
+    for ln in raw_lines:
+        ln = re.sub(r'[─│┌┐└┘├┤┬┴┼╭╮╰╯═║▀▄█▌▐░▒▓■□▪▫△▽▲▼◆◇●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏🎁]+', ' ', ln)
+        ln = _FB_TS_RE.sub("", ln)
+        ln = re.sub(r'(?:working\s*\.?\s*){2,}', ' ', ln, flags=re.I)
+        ln = re.sub(r'\s{2,}', ' ', ln).strip()
         if not ln:
             continue
-        if _FB_CHROME_RE.search(ln):
+        if _FB_CHROME_LINE_RE.search(ln):
             continue
-        # Drop pure short UI fragments
-        if ln in ("×", "x", "S", "?", ">", "$"):
+        if re.match(r'^[·•]?\s*\d+(?:\.\d+)?s\s*$', ln):
             continue
-        lines.append(ln)
-    return "\n".join(lines)
-
-def _fb_extract_reply(raw_since_send: str, prompt_text: str) -> str:
-    cleaned = _fb_strip_tui(raw_since_send)
-    if not cleaned:
+        if re.match(r'^\d+m left\b', ln, re.I):
+            continue
+        cleaned.append(ln)
+    # Find the prompt echo line and keep ONLY what follows it
+    if p_head:
+        last_echo_idx = -1
+        for i, ln in enumerate(cleaned):
+            low = ln.lower()
+            if p_head in low or (len(low) >= 12 and low in p_flat):
+                last_echo_idx = i
+        if last_echo_idx != -1:
+            cleaned = cleaned[last_echo_idx + 1:]
+    # Remove internal Thinking/capability preamble lines if followed by a real answer
+    joined = "\n".join(cleaned).strip()
+    if not joined:
         return ""
-    # Remove echoed prompt fragment if Freebuff printed it back
-    p_flat = re.sub(r'\s+', ' ', (prompt_text or "").strip())
-    p_head = p_flat[:28].lower()
-    out_lines = []
-    skip_echo = bool(p_head)
-    for ln in cleaned.split("\n"):
-        ln_clean = _FB_TS_RE.sub("", ln).strip()
-        if not ln_clean:
-            continue
-        # Skip echoed first prompt line(s)
-        if skip_echo:
-            low = ln_clean.lower()
-            if p_head and (p_head in low or low in p_flat.lower()):
-                continue
-            # Also drop pure timestamp/status lines right after echo
-            if re.match(r'^(?:\d+s\b|\d+m left)', low):
-                continue
-            skip_echo = False
-        # Skip trailing timing metrics
-        if re.match(r'^[·•]?\s*\d+(?:\.\d+)?s\s*$', ln_clean):
-            continue
-        if re.match(r'^\d+m left\b', ln_clean, re.I):
-            continue
-        # Deduplicate immediate repeated redraw lines
-        if out_lines and out_lines[-1] == ln_clean:
-            continue
-        out_lines.append(ln_clean)
-    return "\n".join(out_lines).strip()
+    # Trim obvious internal monologue prefix when Bengali or real heading follows
+    m_bn = re.search(r'(?:Checking what capabilities|Thinking\s*\.\.\.).*?([\u0980-\u09FF].*)', joined, re.S)
+    if m_bn and len(m_bn.group(1).strip()) >= 15:
+        joined = m_bn.group(1).strip()
+    else:
+        # Strip leading "Thinking..." / "Checking what capabilities..." paragraph before blank/sentence
+        joined = re.sub(r'^(?:Checking what capabilities[^\n]*\n?)+', '', joined, flags=re.I).strip()
+    return joined.strip()
 
-def _fb_set_winsize(fd, rows=40, cols=140):
+def _fb_set_winsize(fd, rows=50, cols=160):
     try:
         import fcntl, termios, struct
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -937,11 +1055,11 @@ def fb_bridge_ensure(cwd=None):
     if not is_freebuff_logged_in():
         return False, "FREEBUFF_NOT_LOGGED_IN"
     with FB_BRIDGE["lock"]:
-        if FB_BRIDGE["running"] and FB_BRIDGE["fd"] is not None:
+        if FB_BRIDGE["running"] and FB_BRIDGE["fd"] is not None and FB_BRIDGE["screen"] is not None:
             return True, ""
         import pty
         target = cwd if (cwd and os.path.isdir(cwd)) else WORKDIR
-        FB_BRIDGE["buf"] = ""
+        FB_BRIDGE["screen"] = _MiniVTScreen(rows=50, cols=160)
         FB_BRIDGE["running"] = True
         try:
             pid, fd = pty.fork()
@@ -949,10 +1067,10 @@ def fb_bridge_ensure(cwd=None):
                 os.chdir(target)
                 os.environ["NO_COLOR"] = "1"
                 os.environ["TERM"] = "xterm-256color"
-                os.environ["COLUMNS"] = "140"
-                os.environ["LINES"] = "40"
+                os.environ["COLUMNS"] = "160"
+                os.environ["LINES"] = "50"
                 os.execvp(fb_bin, [fb_bin])
-            _fb_set_winsize(fd, 40, 140)
+            _fb_set_winsize(fd, 50, 160)
             FB_BRIDGE["proc"] = pid
             FB_BRIDGE["fd"] = fd
         except Exception as e:
@@ -971,20 +1089,21 @@ def fb_bridge_ensure(cwd=None):
                         break
                     txt = data.decode("utf-8", errors="replace")
                     with FB_BRIDGE["lock"]:
-                        FB_BRIDGE["buf"] = (FB_BRIDGE["buf"] + txt)[-120000:]
+                        if FB_BRIDGE["screen"] is not None:
+                            FB_BRIDGE["screen"].feed(txt)
             except (OSError, TypeError, ValueError):
                 break
         with FB_BRIDGE["lock"]:
             FB_BRIDGE["running"] = False
 
     threading.Thread(target=_bridge_reader, daemon=True).start()
-    # Brief warm-up wait for TUI prompt readiness
     deadline = time.time() + 10.0
     while time.time() < deadline:
         with FB_BRIDGE["lock"]:
             if not FB_BRIDGE["running"]:
                 return False, "Freebuff exited during startup."
-            if "Enter a coding task" in FB_BRIDGE["buf"] or "/ for commands" in FB_BRIDGE["buf"] or len(FB_BRIDGE["buf"]) > 600:
+            lines = "\n".join(FB_BRIDGE["screen"].get_lines()) if FB_BRIDGE["screen"] else ""
+            if "Enter a coding task" in lines or "/ for commands" in lines:
                 break
         time.sleep(0.3)
     return True, ""
@@ -997,24 +1116,19 @@ def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
         return None, "Freebuff is busy with another request. Wait a moment and retry."
     try:
         with FB_BRIDGE["lock"]:
-            start_pos = len(FB_BRIDGE["buf"])
             fd_w = FB_BRIDGE["fd"]
-            if not FB_BRIDGE["running"] or fd_w is None:
+            if not FB_BRIDGE["running"] or fd_w is None or FB_BRIDGE["screen"] is None:
                 return None, "Freebuff session stopped unexpectedly."
-        # Flatten newlines so interactive input submits cleanly in one turn
+            before_lines = list(FB_BRIDGE["screen"].get_lines())
         clean_prompt = re.sub(r'[\r\n]+', ' ', (prompt or "").strip())
         if not clean_prompt:
             return None, "Empty prompt."
-        emit({"type": "status", "text": "Freebuff working..."})
+        emit({"type": "status", "text": "Freebuff thinking..."})
         os.write(fd_w, (clean_prompt + "\r").encode("utf-8"))
 
         t0 = time.time()
         last_change = t0
-        last_len = start_pos
-        last_reply = ""
-        sent_len = 0
-        saw_reply = False
-
+        last_snap = "\n".join(before_lines)
         while time.time() - t0 < timeout_s:
             if is_stopped():
                 try:
@@ -1022,37 +1136,272 @@ def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
                 except OSError:
                     pass
                 break
-            time.sleep(0.45)
+            time.sleep(0.5)
             with FB_BRIDGE["lock"]:
-                buf = FB_BRIDGE["buf"]
                 alive = FB_BRIDGE["running"]
-            if len(buf) > last_len:
-                last_len = len(buf)
+                cur_lines = FB_BRIDGE["screen"].get_lines() if FB_BRIDGE["screen"] else []
+            snap = "\n".join(cur_lines)
+            if snap != last_snap:
+                last_snap = snap
                 last_change = time.time()
-            raw_new = buf[start_pos:]
-            reply = _fb_extract_reply(raw_new, clean_prompt)
-            if reply and reply != last_reply:
-                last_reply = reply
-                saw_reply = True
-                if len(reply) > sent_len:
-                    emit({"type": "token", "text": reply[sent_len:]})
-                    sent_len = len(reply)
             idle = time.time() - last_change
-            # Done once TUI prompt returns after reply, or reply stayed idle
-            if saw_reply and idle >= 2.8 and ("Enter a coding task" in raw_new[-600:] or idle >= 5.0):
+            # Wait until screen settles cleanly (zero duplicate redraw spam!)
+            has_prompt_back = any("Enter a coding task" in ln or "/ for commands" in ln for ln in cur_lines[-6:])
+            if (time.time() - t0) > 2.5 and idle >= 3.0 and (has_prompt_back or idle >= 6.0):
                 break
             if not alive:
                 break
-        if not last_reply:
+
+        reply = _fb_clean_lines(last_snap.split("\n"), clean_prompt)
+        if not reply:
             return None, "Freebuff returned no readable output (session may need re-login)."
-        # Return empty string as cli_res because tokens were already streamed cleanly
-        return "", None
+        emit({"type": "token", "text": reply})
+        return reply, None
     except Exception as e:
         return None, f"Freebuff bridge error: {e}"
     finally:
         FB_BRIDGE["turn_lock"].release()
 
 # ====================================================================================
+
+
+# ===================== GOOGLE DRIVE AUTO-NUMBERED SESSION BACKUP & SYNC =====================
+GDRIVE_LOCK = threading.Lock()
+GDRIVE_STATE = {
+    "connected": False,
+    "mode": "",            # "colab_mount" or "oauth_api"
+    "folder_name": "",     # e.g. "Adda (1) 2026-12-18 16-30"
+    "folder_id": "",       # Drive API folder ID (when using oauth_api)
+    "mount_path": "",      # Local path on Colab mount
+    "access_token": "",    # Drive OAuth access token (Kaggle / API mode)
+    "last_sync": 0.0,
+    "last_sync_count": 0,
+    "last_error": "",
+    "synced_meta": {},     # rel_path -> (mtime, size)
+    "loop_started": False,
+}
+
+def _gd_next_session_name(existing_names):
+    max_n = 0
+    for nm in existing_names:
+        if not nm:
+            continue
+        if nm.strip() == "Adda":
+            max_n = max(max_n, 1)
+        m = re.match(r'^Adda\s*\((\d+)\)', nm.strip(), re.I)
+        if m:
+            max_n = max(max_n, int(m.group(1)))
+        m2 = re.match(r'^Adda\s+(\d+)\b', nm.strip(), re.I)
+        if m2:
+            max_n = max(max_n, int(m2.group(1)))
+    nxt = max_n + 1
+    stamp = time.strftime("%Y-%m-%d %H-%M")
+    return f"Adda ({nxt}) {stamp}"
+
+def _gd_api_req(url, token, method="GET", data=None, content_type="application/json"):
+    hdrs = {"Authorization": f"Bearer {token}"}
+    if content_type:
+        hdrs["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return resp.read()
+
+def gdrive_connect_colab():
+    if not IS_COLAB:
+        return {"ok": False, "error": "Native Drive mount is only available on Google Colab. Use OAuth token on Kaggle."}
+    try:
+        from google.colab import drive
+        mount_root = "/content/drive"
+        if not os.path.isdir(os.path.join(mount_root, "MyDrive")):
+            drive.mount(mount_root, force_remount=False)
+        my_drive = os.path.join(mount_root, "MyDrive")
+        existing = [d for d in os.listdir(my_drive) if os.path.isdir(os.path.join(my_drive, d)) and d.lower().startswith("adda")]
+        fname = _gd_next_session_name(existing)
+        fpath = os.path.join(my_drive, fname)
+        os.makedirs(fpath, exist_ok=True)
+        os.makedirs(os.path.join(fpath, "outputs"), exist_ok=True)
+        os.makedirs(os.path.join(fpath, "inputs"), exist_ok=True)
+        with GDRIVE_LOCK:
+            GDRIVE_STATE.update({
+                "connected": True, "mode": "colab_mount",
+                "folder_name": fname, "mount_path": fpath,
+                "folder_id": "", "last_error": "", "synced_meta": {},
+            })
+        _gd_start_backup_loop()
+        gdrive_sync_now()
+        return gdrive_status()
+    except Exception as e:
+        with GDRIVE_LOCK:
+            GDRIVE_STATE["last_error"] = str(e)[:200]
+        return {"ok": False, "error": str(e)}
+
+def gdrive_connect_token(token: str):
+    tok = (token or "").strip()
+    if not tok:
+        return {"ok": False, "error": "Access token is required."}
+    try:
+        # List existing Adda folders in My Drive root
+        q_str = urllib.parse.quote("mimeType='application/vnd.google-apps.folder' and trashed=false and name contains 'Adda'")
+        raw = _gd_api_req(f"https://www.googleapis.com/drive/v3/files?q={q_str}&fields=files(id,name)&pageSize=100", tok)
+        files = json.loads(raw.decode("utf-8")).get("files", [])
+        fname = _gd_next_session_name([f.get("name", "") for f in files])
+        body = json.dumps({"name": fname, "mimeType": "application/vnd.google-apps.folder"}).encode("utf-8")
+        created = json.loads(_gd_api_req("https://www.googleapis.com/drive/v3/files?fields=id,name", tok, method="POST", data=body).decode("utf-8"))
+        fid = created.get("id", "")
+        with GDRIVE_LOCK:
+            GDRIVE_STATE.update({
+                "connected": True, "mode": "oauth_api",
+                "folder_name": fname, "folder_id": fid,
+                "mount_path": "", "access_token": tok,
+                "last_error": "", "synced_meta": {},
+            })
+        _gd_start_backup_loop()
+        gdrive_sync_now()
+        return gdrive_status()
+    except Exception as e:
+        with GDRIVE_LOCK:
+            GDRIVE_STATE["last_error"] = str(e)[:220]
+        return {"ok": False, "error": f"Drive API error: {e}"}
+
+def gdrive_status():
+    with GDRIVE_LOCK:
+        return {
+            "ok": True,
+            "env": ENV_NAME,
+            "connected": GDRIVE_STATE["connected"],
+            "mode": GDRIVE_STATE["mode"],
+            "folder_name": GDRIVE_STATE["folder_name"],
+            "folder_id": GDRIVE_STATE["folder_id"],
+            "last_sync": GDRIVE_STATE["last_sync"],
+            "last_sync_count": GDRIVE_STATE["last_sync_count"],
+            "last_error": GDRIVE_STATE["last_error"],
+            "auto_interval_s": 120,
+        }
+
+def _gd_iter_local_files():
+    items = []
+    if os.path.isfile(STATE_FILE):
+        items.append(("gemini_gui_state.json", STATE_FILE))
+    for sub, root_d in (("outputs", OUTPUT_DIR), ("inputs", INPUT_DIR)):
+        if not os.path.isdir(root_d):
+            continue
+        for r, _, fs in os.walk(root_d):
+            for fn in fs:
+                fp = os.path.join(r, fn)
+                rel = os.path.join(sub, os.path.relpath(fp, root_d)).replace("\\", "/")
+                items.append((rel, fp))
+    return items
+
+def gdrive_sync_now():
+    with GDRIVE_LOCK:
+        if not GDRIVE_STATE["connected"]:
+            return {"ok": False, "error": "Google Drive not connected."}
+        mode = GDRIVE_STATE["mode"]
+        mount_p = GDRIVE_STATE["mount_path"]
+        fid = GDRIVE_STATE["folder_id"]
+        tok = GDRIVE_STATE["access_token"]
+        meta = dict(GDRIVE_STATE["synced_meta"])
+    count = 0
+    try:
+        for rel, fp in _gd_iter_local_files():
+            if not os.path.isfile(fp):
+                continue
+            st = os.stat(fp)
+            sig = (int(st.st_mtime), int(st.st_size))
+            if meta.get(rel) == sig:
+                continue
+            if mode == "colab_mount" and mount_p:
+                dst = os.path.join(mount_p, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(fp, dst)
+                meta[rel] = sig
+                count += 1
+            elif mode == "oauth_api" and fid and tok:
+                # Simple multipart upload into the session Drive folder
+                safe_name = rel.replace("/", "__")
+                q_str = urllib.parse.quote(f"'{fid}' in parents and name='{safe_name}' and trashed=false")
+                found = json.loads(_gd_api_req(f"https://www.googleapis.com/drive/v3/files?q={q_str}&fields=files(id,name)", tok).decode("utf-8")).get("files", [])
+                with open(fp, "rb") as fbin:
+                    raw = fbin.read()
+                if found:
+                    ex_id = found[0]["id"]
+                    _gd_api_req(f"https://www.googleapis.com/upload/drive/v3/files/{ex_id}?uploadType=media", tok, method="PATCH", data=raw, content_type="application/octet-stream")
+                else:
+                    boundary = "===ADDA_GD==="
+                    metadata = json.dumps({"name": safe_name, "parents": [fid]})
+                    body = (
+                        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n"
+                        f"--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+                    ).encode("utf-8") + raw + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                    _gd_api_req("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart", tok, method="POST", data=body, content_type=f"multipart/related; boundary={boundary}")
+                meta[rel] = sig
+                count += 1
+        with GDRIVE_LOCK:
+            GDRIVE_STATE["synced_meta"] = meta
+            GDRIVE_STATE["last_sync"] = time.time()
+            GDRIVE_STATE["last_sync_count"] = count
+            GDRIVE_STATE["last_error"] = ""
+        return {"ok": True, "synced": count, "folder_name": GDRIVE_STATE["folder_name"]}
+    except Exception as e:
+        with GDRIVE_LOCK:
+            GDRIVE_STATE["last_error"] = str(e)[:200]
+        return {"ok": False, "error": str(e)}
+
+def gdrive_list_files():
+    with GDRIVE_LOCK:
+        if not GDRIVE_STATE["connected"]:
+            return {"ok": False, "files": [], "error": "Not connected"}
+        mode, mount_p, fid, tok = GDRIVE_STATE["mode"], GDRIVE_STATE["mount_path"], GDRIVE_STATE["folder_id"], GDRIVE_STATE["access_token"]
+    files = []
+    try:
+        if mode == "colab_mount" and mount_p and os.path.isdir(mount_p):
+            for r, _, fs in os.walk(mount_p):
+                for fn in fs:
+                    fp = os.path.join(r, fn)
+                    rel = os.path.relpath(fp, mount_p).replace("\\", "/")
+                    st = os.stat(fp)
+                    files.append({"id": rel, "name": fn, "rel": rel, "size": st.st_size, "mtime": st.st_mtime})
+        elif mode == "oauth_api" and fid and tok:
+            q_str = urllib.parse.quote(f"'{fid}' in parents and trashed=false")
+            raw = _gd_api_req(f"https://www.googleapis.com/drive/v3/files?q={q_str}&fields=files(id,name,size,modifiedTime)&pageSize=100", tok)
+            for f in json.loads(raw.decode("utf-8")).get("files", []):
+                files.append({"id": f["id"], "name": f["name"], "rel": f["name"], "size": int(f.get("size") or 0), "mtime": 0})
+        return {"ok": True, "folder_name": GDRIVE_STATE["folder_name"], "files": files}
+    except Exception as e:
+        return {"ok": False, "files": [], "error": str(e)}
+
+def gdrive_import_file(file_id: str, name: str):
+    with GDRIVE_LOCK:
+        if not GDRIVE_STATE["connected"]:
+            return {"ok": False, "error": "Not connected"}
+        mode, mount_p, tok = GDRIVE_STATE["mode"], GDRIVE_STATE["mount_path"], GDRIVE_STATE["access_token"]
+    safe_fn = os.path.basename((name or file_id).replace("__", "/")) or "drive_file"
+    dst = os.path.join(INPUT_DIR, safe_fn)
+    try:
+        if mode == "colab_mount" and mount_p:
+            src = os.path.join(mount_p, file_id)
+            if not os.path.isfile(src):
+                return {"ok": False, "error": "File not found in Drive folder."}
+            shutil.copy2(src, dst)
+        elif mode == "oauth_api" and tok:
+            raw = _gd_api_req(f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media", tok)
+            with open(dst, "wb") as f:
+                f.write(raw)
+        return {"ok": True, "name": safe_fn, "full_path": dst, "rel": "inputs/" + safe_fn}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+def _gd_start_backup_loop():
+    with GDRIVE_LOCK:
+        if GDRIVE_STATE["loop_started"]:
+            return
+        GDRIVE_STATE["loop_started"] = True
+    def _loop():
+        while True:
+            time.sleep(120)
+            if GDRIVE_STATE.get("connected"):
+                gdrive_sync_now()
+    threading.Thread(target=_loop, daemon=True).start()
 
 SETUP_STATUS = {"claude": False, "opencode": False, "skills": 0, "done": False}
 OPENCODE_BIN = shutil.which("opencode") or (os.path.expanduser("~/.opencode/bin/opencode") if os.path.exists(os.path.expanduser("~/.opencode/bin/opencode")) else None)
@@ -1802,6 +2151,8 @@ PRICE_TABLE = [
 
 def get_price(model_id: str):
     low = model_id.lower()
+    if low.startswith("freebuff/"):
+        return (0.0, 0.0)
     if low.startswith("opencode/") and ("free" in low or "big-pickle" in low or "x-preview" in low):
         return (0.0, 0.0)
     norm = low.replace(".", "-").replace("_", "-")
@@ -1811,6 +2162,8 @@ def get_price(model_id: str):
     return (1.0, 4.0)
 
 def get_provider(model_id: str) -> str:
+    if model_id.startswith("freebuff/"):
+        return "freebuff-free"
     if model_id.startswith("local/"):
         return "local-gpu"
     if model_id.startswith("opencode/"):
@@ -1830,6 +2183,8 @@ def get_provider(model_id: str) -> str:
 
 def get_brand_name(model_id: str) -> str:
     low = (model_id or "").lower()
+    if low.startswith("freebuff/"):
+        return "Freebuff"
     if low.startswith("local/"):
         return "Local GPU"
     if low.startswith("opencode/"):
@@ -1919,8 +2274,12 @@ def fetch_opencode_free_models():
     except Exception:
         return fallback
 
+FREEBUFF_MODELS = [
+    "freebuff/auto-free",
+    "freebuff/buffy-coder-free",
+]
 OPENCODE_MODELS = fetch_opencode_free_models()
-ALL_MODELS = MODELS + [m for m in LOCAL_MODELS if m not in MODELS] + [m for m in OPENCODE_MODELS if m not in MODELS and m not in LOCAL_MODELS]
+ALL_MODELS = MODELS + [m for m in FREEBUFF_MODELS if m not in MODELS] + [m for m in LOCAL_MODELS if m not in MODELS and m not in FREEBUFF_MODELS] + [m for m in OPENCODE_MODELS if m not in MODELS and m not in FREEBUFF_MODELS and m not in LOCAL_MODELS]
 
 # --- Persistent State ---
 def default_state():
