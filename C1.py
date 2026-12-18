@@ -714,7 +714,7 @@ def get_freebuff_status():
         }
     return st
 
-def start_freebuff_login():
+def start_freebuff_login(force=False):
     fb_bin = ensure_freebuff_cli()
     if not fb_bin:
         with FB_LOCK:
@@ -725,7 +725,7 @@ def start_freebuff_login():
             FB_LOGIN.update({"running": False, "done": True, "error": ""})
         return get_freebuff_status()
     with FB_LOCK:
-        if FB_LOGIN["running"]:
+        if FB_LOGIN["running"] and not force:
             return get_freebuff_status()
         FB_LOGIN.update({"running": True, "url": "", "log": "Starting freebuff login...\n", "done": False, "error": ""})
 

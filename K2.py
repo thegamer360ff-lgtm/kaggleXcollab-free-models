@@ -2526,43 +2526,70 @@ p{color:#a1a7b3;font-size:14px;line-height:1.5;margin:0 0 18px}
 <p>1-time login (no API key or card needed). After signing in, return to Adda and select <b>Work → Freebuff</b>.</p>
 <div id="st" class="wait">Checking Freebuff login status...</div>
 <a id="lnk" class="btn" href="#" target="_blank" rel="noopener" style="display:none">Open Freebuff Login ↗</a>
+<pre id="fblog" style="display:none;margin-top:10px;padding:8px;border-radius:8px;background:#0e1015;color:#9aa0a6;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:130px;overflow:auto"></pre>
 <button class="btn sec" onclick="startLogin()">Refresh / Restart Login Link</button>
 </div>
 <script>
-const K = new URLSearchParams(location.search).get('k') || '';
+const K = new URLSearchParams(location.search).get('k') || '__TOKEN__';
 async function startLogin(){
-  try{ await fetch('/freebuff_login?k=' + encodeURIComponent(K), {method:'POST'}); }catch(e){}
+  const st = document.getElementById('st');
+  st.className = 'wait';
+  st.textContent = 'Generating fresh Freebuff login link...';
+  try{
+    const r = await fetch('/freebuff_login?k=' + encodeURIComponent(K), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({force:true})});
+    if (!r.ok){ st.textContent = 'Login trigger HTTP ' + r.status; return; }
+  }catch(e){
+    st.textContent = 'Network error: ' + (e.message || e);
+    return;
+  }
   poll();
 }
 async function poll(){
+  const st = document.getElementById('st');
+  const lnk = document.getElementById('lnk');
+  const lg = document.getElementById('fblog');
   try{
-    const r = await fetch('/freebuff_status?k=' + encodeURIComponent(K));
+    const r = await fetch('/freebuff_status?k=' + encodeURIComponent(K), {cache:'no-store'});
+    if (!r.ok){
+      st.className = 'wait';
+      st.textContent = 'Status HTTP ' + r.status + ' — reopen Link #2 from your notebook cell.';
+      return;
+    }
     const d = await r.json();
-    const st = document.getElementById('st');
-    const lnk = document.getElementById('lnk');
     if (d.logged_in){
       st.className = 'ok';
       st.textContent = 'Connected ✓ — Freebuff is ready in Adda (Work → Freebuff).';
       lnk.style.display = 'none';
+      lg.style.display = 'none';
       return;
     }
     if (d.login_url){
       st.className = 'wait';
-      st.textContent = 'Click the button below to complete your 1-time Freebuff login:';
+      st.textContent = 'Tap the button below to complete your 1-time Freebuff login:';
       lnk.href = d.login_url;
       lnk.style.display = 'inline-flex';
+      lg.style.display = 'none';
     } else if (d.login_error){
       st.className = 'wait';
       st.textContent = d.login_error;
+      lnk.style.display = 'none';
     } else {
       st.className = 'wait';
-      st.textContent = 'Generating Freebuff login link...';
+      st.textContent = d.login_running ? 'Generating Freebuff login link...' : 'No login link yet — tap Refresh / Restart Login Link below.';
+      lnk.style.display = 'none';
     }
-  }catch(e){}
+    if (d.login_log && !d.login_url){
+      lg.style.display = 'block';
+      lg.textContent = d.login_log.slice(-500);
+    }
+  }catch(e){
+    st.className = 'wait';
+    st.textContent = 'Error checking status: ' + (e.message || e);
+  }
 }
 poll();
 setInterval(poll, 1600);
-</script></body></html>"""
+</script></body></html>""".replace("__TOKEN__", ACCESS_TOKEN)
             _hdrs = [("Set-Cookie", f"adda_auth={ACCESS_TOKEN}; Path=/; Max-Age=2592000; SameSite=Lax")] if qtok else None
             self.reply(page, "text/html; charset=utf-8", 200, _hdrs)
         elif path == "/freebuff_status":
@@ -2731,7 +2758,7 @@ setInterval(poll, 1600);
             self.reply(json.dumps(gdrive_import_file(q.get("id", ""), q.get("name", "")), ensure_ascii=False))
             return
         if self.path.split("?", 1)[0] == "/freebuff_login":
-            self.reply(json.dumps(start_freebuff_login(), ensure_ascii=False))
+            self.reply(json.dumps(start_freebuff_login(force=bool(q.get('force'))), ensure_ascii=False))
             return
         if self.path == "/freebuff_term_start":
             self.reply(json.dumps(fb_term_start(WORKDIR), ensure_ascii=False))
