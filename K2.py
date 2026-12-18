@@ -1559,14 +1559,14 @@ function openFreebuffModal() {
     refreshFreebuffStatus();
   }, 1200);
 }
-$('fbBtn').onclick = openFreebuffModal;
-$('closeFbModal').onclick = () => { clearInterval(fbPollTimer); closeOverlays(); };
-$('fbLoginBtn').onclick = async () => {
+if ($('fbBtn')) $('fbBtn').onclick = openFreebuffModal;
+if ($('closeFbModal')) $('closeFbModal').onclick = () => { clearInterval(fbPollTimer); closeOverlays(); };
+if ($('fbLoginBtn')) $('fbLoginBtn').onclick = async () => {
   $('fbLoginNote').textContent = 'Starting login...';
   await fetch('/freebuff_login', {method:'POST'});
   setTimeout(refreshFreebuffStatus, 600);
 };
-$('fbStartBtn').onclick = async () => {
+if ($('fbStartBtn')) $('fbStartBtn').onclick = async () => {
   fbTermOffset = 0;
   $('fbTermOut').textContent = 'Starting Freebuff TUI...\n';
   const r = await fetch('/freebuff_term_start', {method:'POST'});
@@ -1581,10 +1581,10 @@ async function sendFbInput() {
   await fetch('/freebuff_term_send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text: txt + '\r'})});
   setTimeout(refreshFreebuffStatus, 300);
 }
-$('fbSendBtn').onclick = sendFbInput;
+if ($('fbSendBtn')) $('fbSendBtn').onclick = sendFbInput;
 $('fbInp').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); sendFbInput(); } };
-$('fbCtrlCBtn').onclick = () => fetch('/freebuff_term_send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text: '\x03'})});
-$('fbStopBtn').onclick = async () => {
+if ($('fbCtrlCBtn')) $('fbCtrlCBtn').onclick = () => fetch('/freebuff_term_send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text: '\x03'})});
+if ($('fbStopBtn')) $('fbStopBtn').onclick = async () => {
   await fetch('/freebuff_term_stop', {method:'POST'});
   showToast('Freebuff stopped');
   refreshFreebuffStatus();
