@@ -2245,7 +2245,7 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, body, kind="application/json", code=200, extra_headers=None):
         data = body.encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("Content-Type", kind if "charset=" in kind else (kind + "; charset=utf-8"))
         self.send_header("Content-Length", str(len(data)))
         if extra_headers:
             for hk, hv in extra_headers:
@@ -2387,6 +2387,12 @@ code{background:#0e1015;padding:2px 6px;border-radius:5px;font-size:11px;word-br
 </button>
 <button id="syncBtn" class="btn" onclick="syncNow()" style="display:none">Sync Now</button>
 
+<details id="rcloneBox" open>
+  <summary>Kaggle Recommended: Permanent rclone Token (No Expiry!)</summary>
+  <p style="font-size:12px;margin:8px 0 6px">Run <code>rclone authorize "drive"</code> once on PC or Termux, save the JSON token, and paste it here forever:</p>
+  <textarea id="rcInp" class="inp" rows="3" placeholder='Paste rclone token JSON: {"access_token":"...","refresh_token":"..."}'></textarea>
+  <button class="btn" onclick="connectRclone()">Connect Permanently (rclone)</button>
+</details>
 <details id="oauthSetup">
   <summary>One-time Google OAuth Setup (for Kaggle)</summary>
   <p style="font-size:12px;margin:8px 0 6px">In Google Cloud Console → APIs &amp; Services → Credentials → Create OAuth Client ID (Web), add this Redirect URI:</p>
@@ -2456,6 +2462,18 @@ async function saveClient(){
     document.getElementById('st').textContent = d.error || 'Save failed';
   }
 }
+async function connectRclone(){
+  const token = document.getElementById('rcInp').value.trim();
+  if (!token) return;
+  document.getElementById('st').textContent = 'Connecting via rclone (installing if needed)...';
+  const r = await fetch('/gdrive_connect_rclone?k=' + encodeURIComponent(K), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
+  const d = await r.json();
+  if (!d.connected && d.error){
+    document.getElementById('st').className = 'wait';
+    document.getElementById('st').textContent = d.error;
+  }
+  refresh();
+}
 async function connectToken(){
   const token = document.getElementById('tokInp').value.trim();
   if (!token) return;
@@ -2491,10 +2509,7 @@ setInterval(refresh, 5000);
             self.reply(json.dumps(gdrive_list_files(), ensure_ascii=False))
         elif path == "/freebuff_auth":
             if not is_freebuff_logged_in():
-                try:
-                    start_freebuff_login()
-                except Exception:
-                    pass
+                threading.Thread(target=lambda: start_freebuff_login(), daemon=True).start()
             page = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Freebuff Login</title>
 <style>
@@ -2702,6 +2717,9 @@ setInterval(poll, 1600);
             return
         if _pp == "/gdrive_save_client":
             self.reply(json.dumps(gdrive_save_oauth_client(q.get("client_id", ""), q.get("client_secret", "")), ensure_ascii=False))
+            return
+        if _pp == "/gdrive_connect_rclone":
+            self.reply(json.dumps(gdrive_connect_rclone_token(q.get("token", "")), ensure_ascii=False))
             return
         if _pp == "/gdrive_connect_token":
             self.reply(json.dumps(gdrive_connect_token(q.get("token", "")), ensure_ascii=False))
@@ -2932,7 +2950,7 @@ setInterval(poll, 1600);
                         out_tok = max(len(cli_res) // 4, 1)
                         mode = "cli_finished"
                     elif cli_err == "FREEBUFF_NOT_LOGGED_IN":
-                        emit({"type": "error", "error": "Freebuff login required. Click the Freebuff button above (or open the Freebuff Login link printed below your Adda link) to sign in once, then send your task again."})
+                        emit({"type": "error", "error": "Freebuff login required. Open Link #2 (Freebuff 1-Tap Login) printed in your notebook cell output to sign in once, then send your task again."})
                         mode = "cli_finished"
                     else:
                         emit({"type": "tool", "label": f"↻ {cli_err}", "kind": "step", "output": "Continuing seamlessly with Native Agent."})

@@ -454,10 +454,11 @@ def install_optional_toolchain_bg():
     if INSTALL_APT_LIBS and apt_pre is not None:
         def _do_apt():
             _sh(f"{apt_pre}apt-get update -qq", 240)
+            _asound = "libasound2t64" if _sh("apt-cache show libasound2t64 2>/dev/null | grep -q Package:").returncode == 0 else "libasound2"
             pkgs = [
-                "ffmpeg", "xvfb", "fonts-liberation", "libnss3", "libatk1.0-0", "libatk-bridge2.0-0",
+                "ffmpeg", "xvfb", "zstd", "fonts-liberation", "libnss3", "libatk1.0-0", "libatk-bridge2.0-0",
                 "libcups2", "libdrm2", "libxkbcommon0", "libxcomposite1", "libxdamage1", "libxfixes3",
-                "libxrandr2", "libgbm1", "libpango-1.0-0", "libcairo2", "libasound2", "libasound2t64",
+                "libxrandr2", "libgbm1", "libpango-1.0-0", "libcairo2", _asound,
                 "libxi6", "libxxf86vm1", "libxrender1", "libgl1", "libsm6", "libegl1", "libglu1-mesa",
             ]
             _sh_live(f"{apt_pre}DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {' '.join(pkgs)}", "APT packages (ffmpeg, xvfb, gl)", timeout=600)
@@ -620,8 +621,9 @@ def setup_local_gpu_model():
         return
     # Install Ollama if missing
     if not shutil.which("ollama"):
-        print("  … Installing Ollama for local GPU model...", flush=True)
-        _sh("curl -fsSL --connect-timeout 15 --max-time 180 https://ollama.com/install.sh | sh", 240)
+        if not shutil.which("zstd"):
+            _sh("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd", 120)
+        _sh_live("curl -fsSL --connect-timeout 15 --max-time 180 https://ollama.com/install.sh | sh", "Installing Ollama for local GPU model", timeout=240)
     ollama_bin = shutil.which("ollama")
     if not ollama_bin:
         print("  ⚠ Ollama install failed — skipping local GPU model.", flush=True)
@@ -734,7 +736,14 @@ def start_freebuff_login():
             if pid == 0:
                 os.environ["NO_COLOR"] = "1"
                 os.environ["TERM"] = "xterm-256color"
+                os.environ["COLUMNS"] = "500"
+                os.environ["LINES"] = "30"
                 os.execvp(fb_bin, [fb_bin, "login"])
+            try:
+                import fcntl, termios, struct
+                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 500, 0, 0))
+            except Exception:
+                pass
             end_ts = time.time() + 180
             while time.time() < end_ts:
                 if is_freebuff_logged_in():
@@ -753,9 +762,10 @@ def start_freebuff_login():
                     txt = _strip_ansi(chunk.decode("utf-8", errors="replace"))
                     with FB_LOCK:
                         FB_LOGIN["log"] = (FB_LOGIN["log"] + txt)[-4000:]
-                        m = _URL_RE.search(FB_LOGIN["log"])
-                        if m and not FB_LOGIN["url"]:
-                            FB_LOGIN["url"] = m.group(0).rstrip(".,;:")
+                        _urls = [u.rstrip(".,;:)") for u in _URL_RE.findall(FB_LOGIN["log"])]
+                        _best = next((u for u in _urls if "freebuff.com/login" in u or "auth_code=" in u), "") or (_urls[0] if _urls else "")
+                        if _best and (not FB_LOGIN["url"] or ("freebuff.com/login" in _best and "freebuff.com/login" not in FB_LOGIN["url"])):
+                            FB_LOGIN["url"] = _best
             try:
                 os.close(fd)
             except OSError:
@@ -1213,7 +1223,7 @@ def gdrive_connect_colab():
         from google.colab import drive
         mount_root = "/content/drive"
         if not os.path.isdir(os.path.join(mount_root, "MyDrive")):
-            drive.mount(mount_root, force_remount=False)
+            return {"ok": False, "error": "Drive not mounted yet. Run: from google.colab import drive; drive.mount('/content/drive') in a Colab cell first, then tap Continue with Google again."}
         my_drive = os.path.join(mount_root, "MyDrive")
         existing = [d for d in os.listdir(my_drive) if os.path.isdir(os.path.join(my_drive, d)) and d.lower().startswith("adda")]
         fname = _gd_next_session_name(existing)
@@ -1226,6 +1236,69 @@ def gdrive_connect_colab():
                 "connected": True, "mode": "colab_mount",
                 "folder_name": fname, "mount_path": fpath,
                 "folder_id": "", "last_error": "", "synced_meta": {},
+            })
+        _gd_start_backup_loop()
+        gdrive_sync_now()
+        return gdrive_status()
+    except Exception as e:
+        with GDRIVE_LOCK:
+            GDRIVE_STATE["last_error"] = str(e)[:200]
+        return {"ok": False, "error": str(e)}
+
+
+def _ensure_rclone_bin():
+    rc = shutil.which("rclone")
+    if rc:
+        return rc
+    _sh_live("curl -fsSL https://rclone.org/install.sh | bash", "Installing rclone for permanent Drive sync", timeout=180)
+    return shutil.which("rclone")
+
+def gdrive_connect_rclone_token(token_json_str: str):
+    raw = (token_json_str or "").strip()
+    if not raw:
+        return {"ok": False, "error": 'Paste the JSON token from: rclone authorize "drive"'}
+    try:
+        # Validate JSON (accepts raw token object or pasted snippet containing {...})
+        m = re.search(r'\{.*\}', raw, re.S)
+        tok_obj = json.loads(m.group(0) if m else raw)
+        if not tok_obj.get("access_token") and not tok_obj.get("refresh_token"):
+            return {"ok": False, "error": "Invalid rclone token JSON (missing access_token / refresh_token)."}
+        tok_str = json.dumps(tok_obj)
+    except Exception as e:
+        return {"ok": False, "error": f"Invalid JSON token: {e}"}
+    rc_bin = _ensure_rclone_bin()
+    if not rc_bin:
+        return {"ok": False, "error": "rclone could not be installed."}
+    conf_dir = os.path.join(HOME, ".config", "rclone")
+    os.makedirs(conf_dir, exist_ok=True)
+    conf_path = os.path.join(conf_dir, "rclone.conf")
+    with open(conf_path, "w", encoding="utf-8") as _f:
+        _f.write(
+            "[adda_gdrive]\n"
+            "type = drive\n"
+            "scope = drive\n"
+            f"token = {tok_str}\n"
+        )
+    try:
+        r = _sh(f'"{rc_bin}" lsd adda_gdrive: --fast-list', 45)
+        if r.returncode != 0:
+            return {"ok": False, "error": f"rclone Drive check failed: {(r.stderr or r.stdout)[:180]}"}
+        existing = []
+        for ln in (r.stdout or "").splitlines():
+            parts = ln.strip().split(None, 4)
+            if len(parts) >= 5 and parts[4].lower().startswith("adda"):
+                existing.append(parts[4])
+        fname = _gd_next_session_name(existing)
+        _sh(f'"{rc_bin}" mkdir "adda_gdrive:{fname}"', 30)
+        with GDRIVE_LOCK:
+            GDRIVE_STATE.update({
+                "connected": True,
+                "mode": "rclone",
+                "folder_name": fname,
+                "folder_id": "",
+                "mount_path": "",
+                "last_error": "",
+                "synced_meta": {},
             })
         _gd_start_backup_loop()
         gdrive_sync_now()
@@ -1337,6 +1410,19 @@ def gdrive_sync_now():
                     _gd_api_req("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart", tok, method="POST", data=body, content_type=f"multipart/related; boundary={boundary}")
                 meta[rel] = sig
                 count += 1
+        if mode == "rclone":
+            rc_bin = _ensure_rclone_bin()
+            fname = GDRIVE_STATE["folder_name"]
+            if rc_bin and fname:
+                if os.path.isfile(STATE_FILE):
+                    _sh(f'"{rc_bin}" copyto "{STATE_FILE}" "adda_gdrive:{fname}/gemini_gui_state.json"', 60)
+                    count += 1
+                if os.path.isdir(OUTPUT_DIR):
+                    _sh(f'"{rc_bin}" copy "{OUTPUT_DIR}" "adda_gdrive:{fname}/outputs" --update', 180)
+                    count += 1
+                if os.path.isdir(INPUT_DIR):
+                    _sh(f'"{rc_bin}" copy "{INPUT_DIR}" "adda_gdrive:{fname}/inputs" --update', 180)
+                    count += 1
         with GDRIVE_LOCK:
             GDRIVE_STATE["synced_meta"] = meta
             GDRIVE_STATE["last_sync"] = time.time()
@@ -1367,6 +1453,14 @@ def gdrive_list_files():
             raw = _gd_api_req(f"https://www.googleapis.com/drive/v3/files?q={q_str}&fields=files(id,name,size,modifiedTime)&pageSize=100", tok)
             for f in json.loads(raw.decode("utf-8")).get("files", []):
                 files.append({"id": f["id"], "name": f["name"], "rel": f["name"], "size": int(f.get("size") or 0), "mtime": 0})
+        if mode == "rclone":
+            rc_bin = _ensure_rclone_bin()
+            fname = GDRIVE_STATE["folder_name"]
+            if rc_bin and fname:
+                r = _sh(f'"{rc_bin}" lsjson "adda_gdrive:{fname}" -R --files-only', 45)
+                if r.returncode == 0:
+                    for it in json.loads(r.stdout or "[]"):
+                        files.append({"id": it.get("Path", ""), "name": it.get("Name", ""), "rel": it.get("Path", ""), "size": int(it.get("Size") or 0), "mtime": 0})
         return {"ok": True, "folder_name": GDRIVE_STATE["folder_name"], "files": files}
     except Exception as e:
         return {"ok": False, "files": [], "error": str(e)}
@@ -1388,6 +1482,14 @@ def gdrive_import_file(file_id: str, name: str):
             raw = _gd_api_req(f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media", tok)
             with open(dst, "wb") as f:
                 f.write(raw)
+        if mode == "rclone":
+            rc_bin = _ensure_rclone_bin()
+            fname = GDRIVE_STATE["folder_name"]
+            if not rc_bin or not fname:
+                return {"ok": False, "error": "rclone Drive not ready."}
+            r = _sh(f'"{rc_bin}" copyto "adda_gdrive:{fname}/{file_id}" "{dst}"', 90)
+            if r.returncode != 0:
+                return {"ok": False, "error": (r.stderr or r.stdout)[:160]}
         return {"ok": True, "name": safe_fn, "full_path": dst, "rel": "inputs/" + safe_fn}
     except Exception as e:
         return {"ok": False, "error": str(e)}
