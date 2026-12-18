@@ -58,7 +58,7 @@ INSTALL_PLAYWRIGHT     = True    # Playwright + Chromium
 INSTALL_REMOTION       = True    # /kaggle/working/remotion-starter
 INSTALL_BLENDER        = True    # Blender 4.2.3 headless
 INSTALL_PY_LIBS        = True    # pillow numpy moviepy imageio opencv-python-headless
-INSTALL_FREEBUFF        = True   # Freebuff CLI (npm install -g freebuff) + 1-click login & interactive TUI
+INSTALL_FREEBUFF        = False  # Disabled: Freebuff prohibits wrapper GUIs (risks account suspension)   # Freebuff CLI (npm install -g freebuff) + 1-click login & interactive TUI
 INSTALL_LOCAL_GPU_MODEL = True   # GPU ডিটেক্ট হলে অটোমেটিক লোকাল মডেল (Ollama) ইনস্টল ও লোড করবে
 LOCAL_MODEL_OVERRIDE   = ""      # খালি থাকলে VRAM অনুযায়ী বেস্ট মডেল অটো-সিলেক্ট হবে (e.g. "qwen2.5-coder:7b")
 OLLAMA_BASE_URL        = "http://127.0.0.1:11434/v1" 
@@ -666,275 +666,120 @@ def setup_local_gpu_model():
         LOCAL_MODELS.append(full_id)
     print(f"  ✓ Local GPU model ready & loaded: {full_id} (FREE $0)", flush=True)
 
-# ===================== FREEBUFF INTEGRATION (1-CLICK LOGIN + PTY BRIDGE) =====================
-FB_LOGIN_TTL = 900   # login link stays alive 15 min (the link dies when the CLI process dies)
-FB_INSTALL_LOCK = threading.Lock()
+# ===================== FREEBUFF INTEGRATION (1-CLICK LOGIN + PTY) =====================
+FREEBUFF_CREDS = os.path.join(HOME, ".config", "manicode", "credentials.json")
 FREEBUFF_BIN = shutil.which("freebuff") or (os.path.join(BIN, "freebuff") if os.path.exists(os.path.join(BIN, "freebuff")) else None)
 FB_LOCK = threading.Lock()
-FB_LOGIN = {"running": False, "url": "", "log": "", "done": False, "error": "", "gen": 0, "proc": None, "expires": 0.0}
-FB_TERM = {"proc": None, "fd": None, "buf": "", "base": 0, "running": False, "lock": threading.Lock()}
-_URL_DONE_RE = re.compile(r'https?://[^\s\x1b"\'<>]+(?=\s)')
-
-def _fb_cfg_dirs():
-    dirs = []
-    env_d = os.environ.get("FREEBUFF_CONFIG_DIR", "").strip()
-    if env_d and os.path.isabs(env_d):
-        dirs.append(env_d)
-    for d in (os.path.join(HOME, ".config", "manicode"), os.path.join(HOME, ".config", "manicode-dev"), os.path.join(HOME, ".config", "manicode-staging")):
-        if d not in dirs:
-            dirs.append(d)
-    return dirs
-
-FREEBUFF_CREDS = os.path.join(_fb_cfg_dirs()[0], "credentials.json")
-
-def _fb_has_token(obj):
-    if isinstance(obj, dict):
-        tok = obj.get("authToken")
-        if isinstance(tok, str) and tok.strip():
-            return True
-        return any(_fb_has_token(v) for v in obj.values())
-    if isinstance(obj, list):
-        return any(_fb_has_token(v) for v in obj)
-    return False
+FB_LOGIN = {"running": False, "url": "", "log": "", "done": False, "error": ""}
+FB_TERM = {"proc": None, "fd": None, "buf": "", "running": False, "lock": threading.Lock()}
+_URL_RE = re.compile(r'https?://[^\s\x1b"\'<>)]+')
 
 def is_freebuff_logged_in():
-    for d in _fb_cfg_dirs():
-        fp = os.path.join(d, "credentials.json")
-        if not os.path.isfile(fp):
-            continue
-        try:
-            with open(fp, encoding="utf-8") as _f:
-                if _fb_has_token(json.load(_f)):
-                    return True
-        except Exception:
-            # half-written / unknown format: trust a non-trivial file
-            try:
-                if os.path.getsize(fp) > 20:
-                    return True
-            except OSError:
-                pass
-    return False
-
-def _node_major():
+    if not os.path.isfile(FREEBUFF_CREDS):
+        return False
     try:
-        return int(_sh("node -v", 10).stdout.strip().lstrip("v").split(".")[0])
+        with open(FREEBUFF_CREDS, encoding="utf-8") as _f:
+            d = json.load(_f)
+        return bool(d)
     except Exception:
-        return 0
+        return os.path.getsize(FREEBUFF_CREDS) > 2
 
-def _fb_find_bin():
-    cands = [FREEBUFF_BIN, shutil.which("freebuff"), os.path.join(BIN, "freebuff"), os.path.join(HOME, ".local", "node", "bin", "freebuff")]
-    try:
-        r = _sh("npm prefix -g", 15)
-        if r.returncode == 0 and r.stdout.strip():
-            cands.append(os.path.join(r.stdout.strip(), "bin", "freebuff"))
-    except Exception:
-        pass
-    for p in cands:
-        if p and os.path.exists(p):
-            return p
-    return None
-
-def ensure_freebuff_cli(log=None):
-    """Install (or locate) the Freebuff CLI. Safe to call from many threads; installs once."""
+def ensure_freebuff_cli():
     global FREEBUFF_BIN
-    say = log or (lambda m: None)
-    p = _fb_find_bin()
-    if p and _node_major() >= 16:
-        FREEBUFF_BIN = p
-        return p
-    if not INSTALL_FREEBUFF:
-        return p
-    with FB_INSTALL_LOCK:
-        p = _fb_find_bin()
-        if p and _node_major() >= 16:
+    for p in (FREEBUFF_BIN, shutil.which("freebuff"), os.path.join(BIN, "freebuff"), os.path.join(HOME, ".local", "node", "bin", "freebuff")):
+        if p and os.path.exists(p):
             FREEBUFF_BIN = p
             return p
-        if _node_major() < 18 and INSTALL_NODE:
-            say("Installing Node.js 20 (Freebuff needs Node 18+)...")
-            try:
-                _ensure_node20()
-            except Exception as e:
-                say(f"Node install note: {e}")
-        if not shutil.which("npm"):
-            say("npm not found — cannot install Freebuff.")
-            return None
-        say("Installing Freebuff CLI (npm)...")
-        r = _sh_live("npm install -g freebuff --no-audit --no-fund", "Freebuff npm install", timeout=300)
-        p = _fb_find_bin()
-        if not p:
-            say("Global npm install failed — retrying into ~/.local ...")
-            _sh_live(f"npm install -g --prefix {HOME}/.local freebuff --no-audit --no-fund", "Freebuff npm install (user prefix)", timeout=300)
-            p = _fb_find_bin()
-        if p:
-            FREEBUFF_BIN = p
-            return p
-        _log_rt(f"  ⚠ Freebuff npm install note: {((r.stderr or '') + (r.stdout or ''))[-200:]}")
+    if INSTALL_FREEBUFF and shutil.which("npm"):
+        r = _sh_live("npm install -g freebuff --no-audit --no-fund", "Freebuff npm install", timeout=240)
+        for p in (shutil.which("freebuff"), os.path.join(BIN, "freebuff"), os.path.join(HOME, ".local", "node", "bin", "freebuff")):
+            if p and os.path.exists(p):
+                FREEBUFF_BIN = p
+                return p
+        if r.returncode != 0:
+            print(f"  ⚠ Freebuff npm install note: {(r.stderr or r.stdout)[:160]}", flush=True)
     return None
-
-def _fb_prefetch_binary():
-    """The npm package is a tiny launcher that downloads the real ~130MB binary on first run; do it early."""
-    try:
-        p = ensure_freebuff_cli()
-        if p:
-            sp.run([p, "--version"], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=240)
-    except Exception:
-        pass
 
 def get_freebuff_status():
-    logged = is_freebuff_logged_in()
     with FB_LOCK:
-        left = int(max(0, FB_LOGIN["expires"] - time.time())) if FB_LOGIN["running"] else 0
         st = {
-            "installed": bool(FREEBUFF_BIN or _fb_find_bin()),
-            "logged_in": logged,
+            "installed": bool(FREEBUFF_BIN or shutil.which("freebuff")),
+            "logged_in": is_freebuff_logged_in(),
             "login_running": FB_LOGIN["running"],
-            "login_url": FB_LOGIN["url"] if not logged else "",
+            "login_url": FB_LOGIN["url"],
             "login_log": FB_LOGIN["log"][-1500:],
-            "login_error": FB_LOGIN["error"] if not logged else "",
-            "login_expires_in": left,
+            "login_error": FB_LOGIN["error"],
             "term_running": bool(FB_TERM["running"]),
-            "note": "1-time login (ad-funded free models). Interactive TUI is bridged into the chat box.",
+            "note": "Requires 1-time login (ad-funded free models). Interactive TUI mode (no headless -p flag).",
         }
     return st
 
-def _fb_kill(proc):
-    if proc is None:
-        return
-    try:
-        os.killpg(proc.pid, 9)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=2)
-    except Exception:
-        pass
-
-def _fb_set_winsize(fd, rows=50, cols=160):
-    try:
-        import fcntl, termios, struct
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-    except Exception:
-        pass
-
-def _fb_spawn(args, cwd=None, rows=50, cols=160):
-    """Start a CLI on a real PTY via Popen (no fork-in-threads hazards). Returns (proc, master_fd)."""
-    import pty
-    master, slave = pty.openpty()
-    _fb_set_winsize(slave, rows, cols)
-    env = dict(os.environ)
-    env.pop("CI", None)
-    env.update({"TERM": "xterm-256color", "NO_COLOR": "1", "COLUMNS": str(cols), "LINES": str(rows), "FORCE_COLOR": "0"})
-    try:
-        proc = sp.Popen(args, stdin=slave, stdout=slave, stderr=slave, cwd=cwd or WORKDIR, env=env, start_new_session=True, close_fds=True)
-    except Exception:
-        os.close(master)
-        os.close(slave)
-        raise
-    os.close(slave)
-    return proc, master
-
 def start_freebuff_login(force=False):
+    fb_bin = ensure_freebuff_cli()
+    if not fb_bin:
+        with FB_LOCK:
+            FB_LOGIN.update({"running": False, "error": "Freebuff CLI not installed (requires Node.js 18+ & npm)."})
+        return get_freebuff_status()
     if is_freebuff_logged_in():
         with FB_LOCK:
-            FB_LOGIN.update({"running": False, "done": True, "error": "", "url": ""})
+            FB_LOGIN.update({"running": False, "done": True, "error": ""})
         return get_freebuff_status()
     with FB_LOCK:
-        if FB_LOGIN["running"] and not force and (time.time() < FB_LOGIN["expires"]):
+        if FB_LOGIN["running"] and not force:
             return get_freebuff_status()
-        FB_LOGIN["gen"] += 1
-        gen = FB_LOGIN["gen"]
-        old = FB_LOGIN["proc"]
-        FB_LOGIN.update({"running": True, "url": "", "log": "Starting Freebuff login...\n", "done": False, "error": "", "proc": None, "expires": time.time() + FB_LOGIN_TTL})
-    _fb_kill(old)
-
-    def _flog(msg):
-        with FB_LOCK:
-            if FB_LOGIN["gen"] == gen:
-                FB_LOGIN["log"] = (FB_LOGIN["log"] + msg + "\n")[-4000:]
+        FB_LOGIN.update({"running": True, "url": "", "log": "Starting freebuff login...\n", "done": False, "error": ""})
 
     def _run_login():
-        import select, codecs
-        proc = None
-        master = None
-        ok = False
+        import pty, select
         try:
-            fb_bin = ensure_freebuff_cli(_flog)
-            if not fb_bin:
-                with FB_LOCK:
-                    if FB_LOGIN["gen"] == gen:
-                        FB_LOGIN["error"] = "Freebuff CLI could not be installed (needs Node.js 18+, npm and Internet)."
-                return
-            _flog("Launching `freebuff login` (first run downloads the binary — can take a minute)...")
-            proc, master = _fb_spawn([fb_bin, "login"], WORKDIR, rows=40, cols=300)
-            with FB_LOCK:
-                if FB_LOGIN["gen"] != gen:
-                    return
-                FB_LOGIN["proc"] = proc
-            dec = codecs.getincrementaldecoder("utf-8")("replace")
-            text = ""
-            deadline = time.time() + FB_LOGIN_TTL
-            while time.time() < deadline:
-                with FB_LOCK:
-                    if FB_LOGIN["gen"] != gen:
-                        return
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.environ["NO_COLOR"] = "1"
+                os.environ["TERM"] = "xterm-256color"
+                os.environ["COLUMNS"] = "500"
+                os.environ["LINES"] = "30"
+                os.execvp(fb_bin, [fb_bin, "login"])
+            try:
+                import fcntl, termios, struct
+                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 500, 0, 0))
+            except Exception:
+                pass
+            end_ts = time.time() + 180
+            while time.time() < end_ts:
                 if is_freebuff_logged_in():
-                    ok = True
-                    break
-                rl, _, _ = select.select([master], [], [], 0.5)
-                if rl:
-                    try:
-                        chunk = os.read(master, 4096)
-                    except OSError:
-                        chunk = b""
-                    if chunk:
-                        text += _strip_ansi(dec.decode(chunk))
-                        text = text[-6000:]
-                        urls = [u.rstrip(".,;:)") for u in _URL_DONE_RE.findall(text + "\n")]
-                        best = ""
-                        for u in urls:
-                            if "freebuff.com/login" in u or "auth_code=" in u:
-                                best = u
-                        if not best and urls:
-                            best = urls[-1]
-                        with FB_LOCK:
-                            if FB_LOGIN["gen"] == gen:
-                                FB_LOGIN["log"] = ("Starting Freebuff login...\n" + text)[-4000:]
-                                if best:
-                                    FB_LOGIN["url"] = best
-                if proc.poll() is not None and not rl:
-                    time.sleep(1.0)  # credentials may land just after exit
-                    ok = is_freebuff_logged_in()
-                    break
-            if ok:
-                with FB_LOCK:
-                    if FB_LOGIN["gen"] == gen:
+                    with FB_LOCK:
                         FB_LOGIN["log"] += "\n✓ Login complete!"
                         FB_LOGIN["done"] = True
-                        FB_LOGIN["url"] = ""
-                        FB_LOGIN["error"] = ""
-            else:
-                with FB_LOCK:
-                    if FB_LOGIN["gen"] == gen:
-                        FB_LOGIN["url"] = ""   # link is dead once the CLI process ends
-                        FB_LOGIN["error"] = "Login link expired or the login process stopped. Tap “Restart Login Link” for a fresh one."
+                    break
+                rlist, _, _ = select.select([fd], [], [], 0.5)
+                if rlist:
+                    try:
+                        chunk = os.read(fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    txt = _strip_ansi(chunk.decode("utf-8", errors="replace"))
+                    with FB_LOCK:
+                        FB_LOGIN["log"] = (FB_LOGIN["log"] + txt)[-4000:]
+                        _urls = [u.rstrip(".,;:)") for u in _URL_RE.findall(FB_LOGIN["log"])]
+                        _best = next((u for u in _urls if "freebuff.com/login" in u or "auth_code=" in u), "") or (_urls[0] if _urls else "")
+                        if _best and (not FB_LOGIN["url"] or ("freebuff.com/login" in _best and "freebuff.com/login" not in FB_LOGIN["url"])):
+                            FB_LOGIN["url"] = _best
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
         except Exception as e:
             with FB_LOCK:
-                if FB_LOGIN["gen"] == gen:
-                    FB_LOGIN["error"] = f"Login error: {str(e)[:200]}"
+                FB_LOGIN["error"] = str(e)[:200]
         finally:
-            _fb_kill(proc)
-            if master is not None:
-                try:
-                    os.close(master)
-                except OSError:
-                    pass
             with FB_LOCK:
-                if FB_LOGIN["gen"] == gen:
-                    FB_LOGIN["running"] = False
-                    FB_LOGIN["proc"] = None
+                FB_LOGIN["running"] = False
 
     threading.Thread(target=_run_login, daemon=True).start()
     return get_freebuff_status()
@@ -946,42 +791,42 @@ def fb_term_start(cwd=None):
     with FB_TERM["lock"]:
         if FB_TERM["running"]:
             return {"ok": True, "already": True}
+        import pty
         target = cwd if (cwd and os.path.isdir(cwd)) else WORKDIR
+        FB_TERM["buf"] = ""
+        FB_TERM["running"] = True
         try:
-            proc, fd = _fb_spawn([fb_bin], target, rows=40, cols=140)
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(target)
+                os.environ["NO_COLOR"] = "1"
+                os.environ["TERM"] = "xterm-256color"
+                os.execvp(fb_bin, [fb_bin])
+            FB_TERM["proc"] = pid
+            FB_TERM["fd"] = fd
         except Exception as e:
+            FB_TERM["running"] = False
             return {"ok": False, "error": str(e)}
-        FB_TERM.update({"buf": "", "base": 0, "running": True, "proc": proc, "fd": fd})
 
-    def _reader(proc_r, fd_r):
-        import select, codecs
-        dec = codecs.getincrementaldecoder("utf-8")("replace")
-        while True:
-            with FB_TERM["lock"]:
-                if not FB_TERM["running"] or FB_TERM["fd"] != fd_r:
-                    return
+    def _reader():
+        import select
+        fd_r = FB_TERM["fd"]
+        while FB_TERM["running"] and fd_r is not None:
             try:
-                rl, _, _ = select.select([fd_r], [], [], 0.3)
-                if rl:
+                rlist, _, _ = select.select([fd_r], [], [], 0.3)
+                if rlist:
                     data = os.read(fd_r, 8192)
                     if not data:
                         break
-                    clean = _strip_ansi(dec.decode(data))
+                    clean = _strip_ansi(data.decode("utf-8", errors="replace"))
                     with FB_TERM["lock"]:
-                        FB_TERM["buf"] += clean
-                        if len(FB_TERM["buf"]) > 60000:
-                            cut = len(FB_TERM["buf"]) - 60000
-                            FB_TERM["buf"] = FB_TERM["buf"][cut:]
-                            FB_TERM["base"] += cut
-                elif proc_r.poll() is not None:
-                    break
+                        FB_TERM["buf"] = (FB_TERM["buf"] + clean)[-60000:]
             except (OSError, TypeError, ValueError):
                 break
         with FB_TERM["lock"]:
-            if FB_TERM["fd"] == fd_r:
-                FB_TERM["running"] = False
+            FB_TERM["running"] = False
 
-    threading.Thread(target=_reader, args=(proc, fd), daemon=True).start()
+    threading.Thread(target=_reader, daemon=True).start()
     return {"ok": True}
 
 def fb_term_send(text: str):
@@ -997,32 +842,36 @@ def fb_term_send(text: str):
             return {"ok": False, "error": str(e)}
 
 def fb_term_poll(offset: int = 0):
-    """Offsets are absolute character counts (stay valid after the rolling buffer trims)."""
     with FB_TERM["lock"]:
-        base = FB_TERM["base"]
         b = FB_TERM["buf"]
-        total = base + len(b)
-        off = max(base, min(int(offset or 0), total))
-        return {"text": b[off - base:], "next": total, "running": FB_TERM["running"]}
+        off = max(0, min(offset, len(b)))
+        return {"text": b[off:], "next": len(b), "running": FB_TERM["running"]}
 
 def fb_term_stop():
     with FB_TERM["lock"]:
-        proc, fd_c = FB_TERM["proc"], FB_TERM["fd"]
-        FB_TERM.update({"running": False, "proc": None, "fd": None})
-    _fb_kill(proc)
+        pid = FB_TERM["proc"]
+        fd_c = FB_TERM["fd"]
+        FB_TERM["running"] = False
+        FB_TERM["proc"] = None
+        FB_TERM["fd"] = None
     if fd_c is not None:
         try:
             os.close(fd_c)
+        except OSError:
+            pass
+    if pid:
+        try:
+            os.kill(pid, 9)
         except OSError:
             pass
     return {"ok": True}
 
 
 # ===================== FREEBUFF REAL VT100 SCREEN BUFFER & BRIDGE =====================
-FB_BRIDGE = {"proc": None, "fd": None, "screen": None, "running": False, "bp": False, "lock": threading.Lock(), "turn_lock": threading.Lock()}
+FB_BRIDGE = {"proc": None, "fd": None, "screen": None, "running": False, "lock": threading.Lock(), "turn_lock": threading.Lock()}
 _FB_CHROME_LINE_RE = re.compile(
     r'(?:Session active|hours? remaining|day streak|End session|'
-    r'Enter a coding task|/ for commands|Type prompt or|\bctrl\+[a-z]\b|esc to interrupt|'
+    r'Enter a coding task|/ for commands|Type prompt or|\bctrl\+[a-z]\b|'
     r'Every streak day earns XP|May use data for AI training|'
     r'Freebuff v?\d|Welcome to Freebuff|left\s*[·•]\s*[\d.]+K|\(\d+%\)|'
     r'(?:working\s*\.?\s*){2,}|'
@@ -1030,29 +879,21 @@ _FB_CHROME_LINE_RE = re.compile(
     re.I
 )
 _FB_TS_RE = re.compile(r'\[\d{1,2}:\d{2}\s*(?:AM|PM)\]', re.I)
-_FB_BUSY_RE = re.compile(r'(?:esc to interrupt|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|\b(?:working|thinking|generating|planning|reading|editing|running)\b\s*(?:\.{2,}|…))', re.I)
-_FB_READY_MARKERS = ("Enter a coding task", "/ for commands", "Type prompt or")
 
 class _MiniVTScreen:
-    """Lightweight pure-Python VT100 screen grid (with scrollback) so TUI redraws NEVER duplicate text."""
-    def __init__(self, rows=50, cols=160, max_hist=2000):
+    """Lightweight pure-Python VT100 screen grid so TUI redraws NEVER duplicate text."""
+    def __init__(self, rows=50, cols=160):
         self.rows = rows
         self.cols = cols
-        self.max_hist = max_hist
         self.grid = [[" "] * cols for _ in range(rows)]
-        self.hist = []
         self.r = 0
         self.c = 0
-        self._saved = (0, 0)
         self._esc_buf = ""
         self._in_esc = False
         self._in_osc = False
 
     def _scroll(self):
-        top = "".join(self.grid.pop(0)).rstrip()
-        self.hist.append(top)
-        if len(self.hist) > self.max_hist:
-            del self.hist[:len(self.hist) - self.max_hist]
+        self.grid.pop(0)
         self.grid.append([" "] * self.cols)
         self.r = self.rows - 1
 
@@ -1073,10 +914,10 @@ class _MiniVTScreen:
                 row[i] = " "
 
     def _clear_screen(self, mode=2):
-        if mode in (2, 3):
+        if mode == 2 or mode == 3:
             self.grid = [[" "] * self.cols for _ in range(self.rows)]
-            if mode == 3:
-                self.hist = []
+            self.r = 0
+            self.c = 0
         elif mode == 0:
             self._clear_line(0)
             for rr in range(self.r + 1, self.rows):
@@ -1087,93 +928,45 @@ class _MiniVTScreen:
                 self.grid[rr] = [" "] * self.cols
 
     def _handle_csi(self, body, final):
-        private = body[:1] in ("?", ">", "<", "=")
         nums = []
         clean_b = body.lstrip("?><=")
         if clean_b:
             for p in clean_b.split(";"):
                 nums.append(int(p) if p.isdigit() else 0)
         n1 = nums[0] if nums else 0
-        k = max(1, n1)
-        if private:
-            if final in ("h", "l") and n1 in (47, 1047, 1049) and final == "h":
-                self._clear_screen(2)
-                self.r = self.c = 0
-            return
         if final in ("H", "f"):
             rr = (nums[0] if len(nums) >= 1 and nums[0] > 0 else 1) - 1
             cc = (nums[1] if len(nums) >= 2 and nums[1] > 0 else 1) - 1
             self.r = max(0, min(self.rows - 1, rr))
             self.c = max(0, min(self.cols - 1, cc))
         elif final == "A":
-            self.r = max(0, self.r - k)
+            self.r = max(0, self.r - max(1, n1))
         elif final == "B":
-            self.r = min(self.rows - 1, self.r + k)
+            self.r = min(self.rows - 1, self.r + max(1, n1))
         elif final == "C":
-            self.c = min(self.cols - 1, self.c + k)
+            self.c = min(self.cols - 1, self.c + max(1, n1))
         elif final == "D":
-            self.c = max(0, self.c - k)
-        elif final == "E":
-            self.r = min(self.rows - 1, self.r + k)
-            self.c = 0
-        elif final == "F":
-            self.r = max(0, self.r - k)
-            self.c = 0
+            self.c = max(0, self.c - max(1, n1))
         elif final == "G":
-            self.c = max(0, min(self.cols - 1, k - 1))
-        elif final == "d":
-            self.r = max(0, min(self.rows - 1, k - 1))
+            self.c = max(0, min(self.cols - 1, max(1, n1) - 1))
         elif final == "K":
             self._clear_line(n1)
         elif final == "J":
             self._clear_screen(n1)
-        elif final == "X":
-            for i in range(self.c, min(self.cols, self.c + k)):
-                self.grid[self.r][i] = " "
-        elif final == "P":
-            row = self.grid[self.r]
-            del row[self.c:self.c + k]
-            row.extend([" "] * (self.cols - len(row)))
-        elif final == "@":
-            row = self.grid[self.r]
-            row[self.c:self.c] = [" "] * k
-            del row[self.cols:]
-        elif final == "L":
-            for _ in range(k):
-                self.grid.insert(self.r, [" "] * self.cols)
-                self.grid.pop()
-        elif final == "M":
-            for _ in range(k):
-                if self.r < len(self.grid):
-                    self.grid.pop(self.r)
-                    self.grid.append([" "] * self.cols)
-        elif final == "S":
-            for _ in range(k):
-                self.grid.pop(0)
-                self.grid.append([" "] * self.cols)
-        elif final == "T":
-            for _ in range(k):
-                self.grid.pop()
-                self.grid.insert(0, [" "] * self.cols)
-        elif final == "s":
-            self._saved = (self.r, self.c)
-        elif final == "u":
-            self.r, self.c = self._saved
 
     def feed(self, text: str):
         for ch in text:
             if self._in_osc:
                 if ch == "\x07":
                     self._in_osc = False
-                elif ch == "\x1b":          # ST = ESC \
+                elif ch == "\\x1b":
                     self._in_osc = False
-                    self._in_esc = True
-                    self._esc_buf = ""
                 continue
             if self._in_esc:
                 if not self._esc_buf and ch == "]":
                     self._in_osc = True
                     self._in_esc = False
+                    self._esc_buf = ""
                     continue
                 if not self._esc_buf and ch == "[":
                     self._esc_buf = "["
@@ -1188,21 +981,6 @@ class _MiniVTScreen:
                         self._in_esc = False
                         self._esc_buf = ""
                     continue
-                # single-char escapes
-                if ch == "7":
-                    self._saved = (self.r, self.c)
-                elif ch == "8":
-                    self.r, self.c = self._saved
-                elif ch == "M":
-                    self.r = max(0, self.r - 1)
-                elif ch == "D":
-                    self._newline()
-                elif ch == "E":
-                    self._newline()
-                    self.c = 0
-                elif ch == "c":
-                    self._clear_screen(2)
-                    self.r = self.c = 0
                 self._in_esc = False
                 self._esc_buf = ""
                 continue
@@ -1213,19 +991,20 @@ class _MiniVTScreen:
                 self.c = 0
             elif ch == "\n":
                 self._newline()
+                self.c = 0
             elif ch == "\b":
                 self.c = max(0, self.c - 1)
             elif ch == "\t":
                 self.c = min(self.cols - 1, ((self.c // 8) + 1) * 8)
-            elif ord(ch) >= 32 and ord(ch) != 127:
+            elif ord(ch) >= 32:
                 if self.c >= self.cols:
                     self._newline()
                     self.c = 0
                 self.grid[self.r][self.c] = ch
                 self.c += 1
 
-    def get_lines(self, with_history=False):
-        out = [h for h in self.hist if h] if with_history else []
+    def get_lines(self):
+        out = []
         for row in self.grid:
             ln = "".join(row).rstrip()
             if ln:
@@ -1250,6 +1029,7 @@ def _fb_clean_lines(raw_lines, prompt_text=""):
         if re.match(r'^\d+m left\b', ln, re.I):
             continue
         cleaned.append(ln)
+    # Find the prompt echo line and keep ONLY what follows it
     if p_head:
         last_echo_idx = -1
         for i, ln in enumerate(cleaned):
@@ -1258,136 +1038,88 @@ def _fb_clean_lines(raw_lines, prompt_text=""):
                 last_echo_idx = i
         if last_echo_idx != -1:
             cleaned = cleaned[last_echo_idx + 1:]
+    # Remove internal Thinking/capability preamble lines if followed by a real answer
     joined = "\n".join(cleaned).strip()
     if not joined:
         return ""
+    # Trim obvious internal monologue prefix when Bengali or real heading follows
     m_bn = re.search(r'(?:Checking what capabilities|Thinking\s*\.\.\.).*?([\u0980-\u09FF].*)', joined, re.S)
     if m_bn and len(m_bn.group(1).strip()) >= 15:
         joined = m_bn.group(1).strip()
     else:
+        # Strip leading "Thinking..." / "Checking what capabilities..." paragraph before blank/sentence
         joined = re.sub(r'^(?:Checking what capabilities[^\n]*\n?)+', '', joined, flags=re.I).strip()
     return joined.strip()
 
-def _fb_screen_text():
-    with FB_BRIDGE["lock"]:
-        scr = FB_BRIDGE["screen"]
-        return scr.get_lines(with_history=True) if scr is not None else []
+def _fb_set_winsize(fd, rows=50, cols=160):
+    try:
+        import fcntl, termios, struct
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except Exception:
+        pass
 
-_FB_LOGIN_SCREEN_RE = re.compile(r'(?:cli_flow=|auth_code=|press enter to login|appears to be invalid|please log in again)', re.I)
-
-def _fb_invalidate_creds():
-    """The CLI told us the stored key is dead: park it so status flips back to 'login needed'."""
-    for d in _fb_cfg_dirs():
-        fp = os.path.join(d, "credentials.json")
-        if os.path.isfile(fp):
-            try:
-                os.replace(fp, fp + ".invalid")
-            except OSError:
-                pass
-
-def fb_bridge_stop():
-    with FB_BRIDGE["lock"]:
-        proc, fd = FB_BRIDGE["proc"], FB_BRIDGE["fd"]
-        FB_BRIDGE.update({"running": False, "proc": None, "fd": None, "screen": None, "bp": False})
-    _fb_kill(proc)
-    if fd is not None:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-def fb_bridge_ensure(cwd=None, emit=None):
+def fb_bridge_ensure(cwd=None):
     fb_bin = ensure_freebuff_cli()
     if not fb_bin:
         return False, "Freebuff CLI not installed (requires Node.js 18+ & npm)."
     if not is_freebuff_logged_in():
         return False, "FREEBUFF_NOT_LOGGED_IN"
     with FB_BRIDGE["lock"]:
-        alive = FB_BRIDGE["running"] and FB_BRIDGE["fd"] is not None and FB_BRIDGE["screen"] is not None and FB_BRIDGE["proc"] is not None and FB_BRIDGE["proc"].poll() is None
-    if alive:
-        return True, ""
-    fb_bridge_stop()
-    target = cwd if (cwd and os.path.isdir(cwd)) else WORKDIR
-    try:
-        proc, fd = _fb_spawn([fb_bin, "--cwd", target], target, rows=50, cols=160)
-    except Exception as e:
-        return False, f"Freebuff launch error: {e}"
-    with FB_BRIDGE["lock"]:
-        FB_BRIDGE.update({"proc": proc, "fd": fd, "screen": _MiniVTScreen(rows=50, cols=160), "running": True, "bp": False})
+        if FB_BRIDGE["running"] and FB_BRIDGE["fd"] is not None and FB_BRIDGE["screen"] is not None:
+            return True, ""
+        import pty
+        target = cwd if (cwd and os.path.isdir(cwd)) else WORKDIR
+        FB_BRIDGE["screen"] = _MiniVTScreen(rows=50, cols=160)
+        FB_BRIDGE["running"] = True
+        try:
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(target)
+                os.environ["NO_COLOR"] = "1"
+                os.environ["TERM"] = "xterm-256color"
+                os.environ["COLUMNS"] = "160"
+                os.environ["LINES"] = "50"
+                os.execvp(fb_bin, [fb_bin])
+            _fb_set_winsize(fd, 50, 160)
+            FB_BRIDGE["proc"] = pid
+            FB_BRIDGE["fd"] = fd
+        except Exception as e:
+            FB_BRIDGE["running"] = False
+            return False, f"Freebuff launch error: {e}"
 
-    def _bridge_reader(proc_r, fd_r):
-        import select, codecs
-        dec = codecs.getincrementaldecoder("utf-8")("replace")
-        while True:
-            with FB_BRIDGE["lock"]:
-                if not FB_BRIDGE["running"] or FB_BRIDGE["fd"] != fd_r:
-                    return
+    def _bridge_reader():
+        import select
+        fd_r = FB_BRIDGE["fd"]
+        while FB_BRIDGE["running"] and fd_r is not None:
             try:
-                rl, _, _ = select.select([fd_r], [], [], 0.25)
-                if rl:
+                rlist, _, _ = select.select([fd_r], [], [], 0.25)
+                if rlist:
                     data = os.read(fd_r, 8192)
                     if not data:
                         break
-                    txt = dec.decode(data)
+                    txt = data.decode("utf-8", errors="replace")
                     with FB_BRIDGE["lock"]:
-                        if "\x1b[?2004h" in txt:
-                            FB_BRIDGE["bp"] = True
-                        if "\x1b[?2004l" in txt:
-                            FB_BRIDGE["bp"] = False
                         if FB_BRIDGE["screen"] is not None:
                             FB_BRIDGE["screen"].feed(txt)
-                elif proc_r.poll() is not None:
-                    break
             except (OSError, TypeError, ValueError):
                 break
         with FB_BRIDGE["lock"]:
-            if FB_BRIDGE["fd"] == fd_r:
-                FB_BRIDGE["running"] = False
+            FB_BRIDGE["running"] = False
 
-    threading.Thread(target=_bridge_reader, args=(proc, fd), daemon=True).start()
-    deadline = time.time() + 40.0
-    nudged = 0
+    threading.Thread(target=_bridge_reader, daemon=True).start()
+    deadline = time.time() + 10.0
     while time.time() < deadline:
         with FB_BRIDGE["lock"]:
             if not FB_BRIDGE["running"]:
                 return False, "Freebuff exited during startup."
-            scr = FB_BRIDGE["screen"]
-            lines = scr.get_lines() if scr else []
-        blob = "\n".join(lines)
-        if any(mk in blob for mk in _FB_READY_MARKERS):
-            return True, ""
-        low = blob.lower()
-        if _FB_LOGIN_SCREEN_RE.search(blob):
-            fb_bridge_stop()
-            _fb_invalidate_creds()
-            return False, "FREEBUFF_NOT_LOGGED_IN"
-        if emit and lines:
-            emit({"type": "status", "text": ("Freebuff: " + lines[-1].strip())[:80]})
-        if nudged < 4 and any(k in low for k in ("press enter", "press any key", "(y/n)", "trust this", "continue?")):
-            nudged += 1
-            try:
-                os.write(fd, b"\r")
-            except OSError:
-                pass
-            time.sleep(1.0)
-            continue
-        time.sleep(0.4)
-    return True, ""   # screen markers differ between versions — try anyway
+            lines = "\n".join(FB_BRIDGE["screen"].get_lines()) if FB_BRIDGE["screen"] else ""
+            if "Enter a coding task" in lines or "/ for commands" in lines:
+                break
+        time.sleep(0.3)
+    return True, ""
 
-def _fb_type_prompt(fd_w, text):
-    with FB_BRIDGE["lock"]:
-        bp = FB_BRIDGE["bp"]
-    data = text.encode("utf-8")
-    if bp:
-        data = b"\x1b[200~" + data + b"\x1b[201~"
-    for i in range(0, len(data), 1024):
-        os.write(fd_w, data[i:i + 1024])
-        time.sleep(0.02)
-    time.sleep(0.4)
-    os.write(fd_w, b"\r")
-
-def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=600):
-    ok, err = fb_bridge_ensure(cwd, emit)
+def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
+    return None, 'Freebuff wrapper disabled to protect your account (Freebuff prohibits third-party GUI wrappers and issues strikes). Use OpenCode CLI, Claude Code CLI, Aider, or Native Agent instead.'
     if not ok:
         return None, err
     if not FB_BRIDGE["turn_lock"].acquire(blocking=False):
@@ -1397,19 +1129,16 @@ def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=600):
             fd_w = FB_BRIDGE["fd"]
             if not FB_BRIDGE["running"] or fd_w is None or FB_BRIDGE["screen"] is None:
                 return None, "Freebuff session stopped unexpectedly."
-        clean_prompt = re.sub(r'[\r\n]+', ' ', (prompt or "").strip())[:8000]
+            before_lines = list(FB_BRIDGE["screen"].get_lines())
+        clean_prompt = re.sub(r'[\r\n]+', ' ', (prompt or "").strip())
         if not clean_prompt:
             return None, "Empty prompt."
         emit({"type": "status", "text": "Freebuff thinking..."})
-        emit({"type": "tool", "label": "freebuff (interactive session)", "kind": "term", "output": f"cwd: {cwd or WORKDIR}"})
-        before_n = len(_fb_screen_text())
-        _fb_type_prompt(fd_w, clean_prompt)
+        os.write(fd_w, (clean_prompt + "\r").encode("utf-8"))
 
         t0 = time.time()
         last_change = t0
-        last_snap = ""
-        last_status = ""
-        last_hb = t0
+        last_snap = "\n".join(before_lines)
         while time.time() - t0 < timeout_s:
             if is_stopped():
                 try:
@@ -1420,34 +1149,20 @@ def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=600):
             time.sleep(0.5)
             with FB_BRIDGE["lock"]:
                 alive = FB_BRIDGE["running"]
-            all_lines = _fb_screen_text()
-            visible = [ln for ln in all_lines]
-            cleaned = _fb_clean_lines(visible, clean_prompt)
-            busy = any(_FB_BUSY_RE.search(ln) for ln in visible[-12:])
-            if cleaned != last_snap:
-                last_snap = cleaned
+                cur_lines = FB_BRIDGE["screen"].get_lines() if FB_BRIDGE["screen"] else []
+            snap = "\n".join(cur_lines)
+            if snap != last_snap:
+                last_snap = snap
                 last_change = time.time()
-                tail = cleaned.splitlines()[-1] if cleaned else ""
-                if tail and tail != last_status:
-                    last_status = tail
-                    emit({"type": "status", "text": ("Freebuff: " + tail)[:90]})
-            elif time.time() - last_hb >= 5:
-                emit({"type": "status", "text": f"Freebuff working... {int(time.time() - t0)}s"})
-            if time.time() - last_hb >= 5:
-                last_hb = time.time()
             idle = time.time() - last_change
-            tail_lines = all_lines[-8:]
-            if (time.time() - t0) < 30 and not any(mk in ln for ln in all_lines for mk in _FB_READY_MARKERS) and _FB_LOGIN_SCREEN_RE.search("\n".join(all_lines)):
-                fb_bridge_stop()
-                _fb_invalidate_creds()
-                return None, "FREEBUFF_NOT_LOGGED_IN"
-            has_prompt_back = any(mk in ln for ln in tail_lines for mk in _FB_READY_MARKERS)
-            if (time.time() - t0) > 3.0 and not busy and idle >= 3.0 and (has_prompt_back or idle >= 8.0):
+            # Wait until screen settles cleanly (zero duplicate redraw spam!)
+            has_prompt_back = any("Enter a coding task" in ln or "/ for commands" in ln for ln in cur_lines[-6:])
+            if (time.time() - t0) > 2.5 and idle >= 3.0 and (has_prompt_back or idle >= 6.0):
                 break
             if not alive:
                 break
 
-        reply = last_snap
+        reply = _fb_clean_lines(last_snap.split("\n"), clean_prompt)
         if not reply:
             return None, "Freebuff returned no readable output (session may need re-login)."
         emit({"type": "token", "text": reply})
@@ -1913,6 +1628,24 @@ def _gd_start_backup_loop():
                 gdrive_sync_now()
     threading.Thread(target=_loop, daemon=True).start()
 
+INSTALL_AIDER = True
+INSTALL_KILO_CLI = True
+
+def ensure_aider_cli():
+    p = shutil.which("aider")
+    if p:
+        return p
+    _sh_live(f"{sys.executable} -m pip install -q aider-chat", "Installing Aider CLI (free open-source agent)", timeout=300)
+    return shutil.which("aider")
+
+def ensure_kilo_cli():
+    p = shutil.which("kilo") or shutil.which("kilocode")
+    if p:
+        return p
+    if shutil.which("npm"):
+        _sh_live("npm install -g @kilocode/cli --no-audit --no-fund", "Installing Kilo Code CLI (optional free-tier models)", timeout=240)
+    return shutil.which("kilo") or shutil.which("kilocode")
+
 SETUP_STATUS = {"claude": False, "opencode": False, "skills": 0, "done": False}
 OPENCODE_BIN = shutil.which("opencode") or (os.path.expanduser("~/.opencode/bin/opencode") if os.path.exists(os.path.expanduser("~/.opencode/bin/opencode")) else None)
 CLAUDE_BIN = shutil.which("claude") or (os.path.join(BIN, "claude") if os.path.exists(os.path.join(BIN, "claude")) else None)
@@ -1947,10 +1680,8 @@ def _run_setup_all():
             if INSTALL_NODE and not shutil.which("npm"):
                 _ensure_node20()
             _log_rt("⏳ Installing Freebuff CLI (right after Claude Code)...")
-            fb_p = ensure_freebuff_cli(lambda m: _log_rt(f"  {m}"))
+            fb_p = ensure_freebuff_cli()
             _log_rt(f"{'✓' if fb_p else '⚠'} Freebuff CLI: {fb_p or 'not installed (needs Node 18+)'}")
-            if fb_p:
-                threading.Thread(target=_fb_prefetch_binary, daemon=True).start()
         except Exception as e:
             _log_rt(f"⚠ Freebuff setup note: {e}")
 
@@ -1987,16 +1718,14 @@ def write_opencode_kaggle_config(model_id: str, folder: str = None):
     """Write opencode.json in WORKDIR so OpenCode CLI uses Kaggle proxy or local Ollama GPU model."""
     cfg_path = os.path.join(folder or WORKDIR, "opencode.json")
     is_local = model_id.startswith("local/")
-    is_kilo = model_id.startswith("kilo/")
-    clean_id = model_id.replace("opencode/", "", 1).replace("local/", "", 1).replace("kilo/", "", 1)
-    prov_name = "Local GPU (Ollama)" if is_local else ("Kilo Free Gateway" if is_kilo else "Kaggle Proxy")
-    prov_url = OLLAMA_BASE_URL if is_local else (KILO_BASE_URL if is_kilo else PROXY_URL)
-    prov_key = "ollama" if is_local else (KILO_KEY if is_kilo else PROXY_KEY)
-    prov_id = "kilo-free" if is_kilo else "kaggle"
+    clean_id = model_id.replace("opencode/", "").replace("local/", "")
+    prov_name = "Local GPU (Ollama)" if is_local else "Kaggle Proxy"
+    prov_url = OLLAMA_BASE_URL if is_local else PROXY_URL
+    prov_key = "ollama" if is_local else PROXY_KEY
     oc_cfg = {
         "$schema": "https://opencode.ai/config.json",
         "provider": {
-            prov_id: {
+            "kaggle": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": prov_name,
                 "options": {
@@ -2017,11 +1746,11 @@ def write_opencode_kaggle_config(model_id: str, folder: str = None):
             "doom_loop": "allow",
             "question": "deny",
         },
-        "model": f"{prov_id}/{clean_id}",
+        "model": f"kaggle/{clean_id}",
     }
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(oc_cfg, f, indent=2)
-    return f"{prov_id}/{clean_id}"
+    return f"kaggle/{clean_id}"
 
 def scan_claude_jsonl(since_dt):
     """Read real input/output/cache tokens from ~/.claude/projects/**/*.jsonl since since_dt."""
@@ -2139,51 +1868,21 @@ def run_cli_engine(engine: str, model_id: str, prompt: str, emit, is_stopped, ef
         if sid:
             cmd += ["--session", sid]
         cmd.append(prompt)
-        emit({"type": "status", "text": f"Starting OpenCode ({oc_model.split('/', 1)[-1]})..."})
+        emit({"type": "status", "text": f"Starting OpenCode ({oc_model.split('/')[-1]})..."})
         emit({"type": "tool", "label": f"opencode run -m {oc_model}", "kind": "term", "output": f"Session: {sess} · live JSON stream"})
     elif engine == "claude":
         c_bin = CLAUDE_BIN or ensure_claude_cli()
         if not c_bin:
             return None, "Claude Code CLI install failed (check Kaggle Internet ON); switching to Native Agent.", (0, 0)
-        is_gw = model_id.startswith("kilo/")
-        if not is_gw and not HAS_KAGGLE_PROXY:
-            return None, "Claude Code CLI needs a Kaggle Anthropic proxy or a free gateway model (pick a kilo/… free model).", (0, 0)
-        if not is_gw and "claude" not in model_id.lower() and "anthropic" not in model_id.lower():
-            return None, "Claude Code CLI supports Claude models and Kilo free-gateway models only — switch to OpenCode CLI or pick another model.", (0, 0)
+        if "claude" not in model_id.lower() and "anthropic" not in model_id.lower():
+            return None, "Claude Code CLI supports Anthropic Claude models only — switch to OpenCode CLI or pick a Claude model.", (0, 0)
+        clean_m = model_id.split("/")[-1].split("@")[0]
+        cc_envs = write_claude_config(clean_m)
+        env.update(cc_envs)
+        env["OPENAI_BASE_URL"] = PROXY_URL.rstrip("/")
+        env["OPENAI_API_KEY"] = PROXY_KEY
+        cc_model = cc_envs["ANTHROPIC_MODEL"]
         eff = (effort or "auto").strip().lower()
-        gw_settings = None
-        if is_gw:
-            # Claude Code talks Anthropic-format to the free Kilo gateway (no login / no key). Per-session --settings
-            # overrides the global Kaggle settings.json so concurrent chats never clash.
-            cc_model = model_id.split("/", 1)[1]
-            gw_env = {
-                "ANTHROPIC_BASE_URL": KILO_BASE_URL,
-                "ANTHROPIC_AUTH_TOKEN": KILO_KEY,
-                "ANTHROPIC_MODEL": cc_model,
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": cc_model,
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": cc_model,
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": cc_model,
-                "ANTHROPIC_SMALL_FAST_MODEL": cc_model,
-                "CLAUDE_CODE_SUBAGENT_MODEL": cc_model,
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                "DISABLE_AUTOUPDATER": "1",
-            }
-            env.update(gw_env)
-            env.pop("ANTHROPIC_API_KEY", None)
-            gw_settings = os.path.join(sess, ".claude_gateway_settings.json")
-            with open(gw_settings, "w", encoding="utf-8") as _gf:
-                json.dump({"env": gw_env}, _gf)
-            try:
-                write_claude_config(cc_model)  # keeps onboarding flag/skills/CLAUDE.md in place
-            except Exception:
-                pass
-        else:
-            clean_m = model_id.split("/")[-1].split("@")[0]
-            cc_envs = write_claude_config(clean_m)
-            env.update(cc_envs)
-            env["OPENAI_BASE_URL"] = PROXY_URL.rstrip("/")
-            env["OPENAI_API_KEY"] = PROXY_KEY
-            cc_model = cc_envs["ANTHROPIC_MODEL"]
         cmd = [
             c_bin, "-p", prompt,
             "--model", cc_model,
@@ -2192,8 +1891,6 @@ def run_cli_engine(engine: str, model_id: str, prompt: str, emit, is_stopped, ef
             "--append-system-prompt",
             "Answer directly and concisely. Save deliverables to ./outputs/. Never read gemini_gui_state.json, opencode.json, or /kaggle/working/.virtual_documents unless explicitly asked.",
         ]
-        if gw_settings:
-            cmd += ["--settings", gw_settings]
         env["IS_SANDBOX"] = "1"
         cmd += ["--permission-mode", "bypassPermissions", "--disallowedTools", "AskUserQuestion"]
         if sid:
@@ -2203,7 +1900,7 @@ def run_cli_engine(engine: str, model_id: str, prompt: str, emit, is_stopped, ef
             cmd.extend(["--effort", eff])
         eff_tag = f" · effort={eff}" if eff != "auto" else ""
         emit({"type": "status", "text": f"Starting Claude CLI ({cc_model}{eff_tag})..."})
-        emit({"type": "tool", "label": f"claude -p --model {cc_model}{eff_tag}", "kind": "term", "output": f"Endpoint: {KILO_BASE_URL if is_gw else ANTHROPIC_ENDPOINT} · session={os.path.basename(sess)}"})
+        emit({"type": "tool", "label": f"claude -p --model {cc_model}{eff_tag}", "kind": "term", "output": f"Endpoint: {ANTHROPIC_ENDPOINT} · session={os.path.basename(sess)}"})
     else:
         return None, "", (0, 0)
 
@@ -2366,23 +2063,13 @@ def run_cli_engine(engine: str, model_id: str, prompt: str, emit, is_stopped, ef
                         elif tstatus in ("completed", "error") and tout:
                             emit({"type": "status", "text": f"{'✗' if tstatus == 'error' else '✓'} {lbl[:70]}"})
                         continue
-                    if etype == "retry":
-                        r_err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
-                        emit({"type": "status", "text": f"Rate-limited ({r_err.get('status', '?')}) · retry #{ev.get('attempt', '?')} — free tier is busy, waiting..."})
-                        continue
                     if etype == "error":
                         err_obj = ev.get("error")
-                        if isinstance(err_obj, dict):
-                            err_txt = (err_obj.get("data") or {}).get("message") if isinstance(err_obj.get("data"), dict) else None
-                            err_txt = err_txt or err_obj.get("message") or err_obj.get("name") or str(err_obj)
-                        else:
-                            err_txt = str(err_obj or ev.get("message") or line)
+                        err_txt = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or ev.get("message") or line)
                         plain_lines.append(f"Error: {err_txt}")
-                        emit({"type": "status", "text": f"Error: {str(err_txt)[:70]}"})
+                        emit({"type": "status", "text": f"Error: {err_txt[:70]}"})
                         continue
 
-            if isinstance(ev, dict):
-                continue  # unknown structured CLI event: never leak raw JSON into the chat
             plain_lines.append(line)
             if len(line) < 110 and line != last_status:
                 last_status = line
@@ -2417,8 +2104,6 @@ def run_cli_engine(engine: str, model_id: str, prompt: str, emit, is_stopped, ef
 
     if rc != 0 and not streamed_any_text and not plain_text:
         return None, f"{engine} CLI exited with code {rc}; switching to Native Agent.", tok_pair
-    if not streamed_any_text and any(k in plain_text.lower() for k in ("freeusagelimit", "rate limit", "rate-limited", "429")):
-        return None, f"{engine} CLI: free tier rate-limited ({plain_text[:90]}); switching model.", tok_pair
     if rc != 0 and not streamed_any_text and any(k in plain_text.lower() for k in ("unknown option", "cannot be used with root", "not authenticated", "invalid api key")):
         return None, f"{engine} CLI failed ({plain_text[:120]}); switching to Native Agent.", tok_pair
 
@@ -2490,13 +2175,6 @@ def read_skill_body(skill_id: str, max_chars: int = 5000):
     except Exception:
         return "", ""
 
-_PW_CACHE = {"t": 0.0, "v": False}
-def _cached_playwright_ok():
-    if time.time() - _PW_CACHE["t"] > 120:
-        _PW_CACHE["v"] = _sh(f"{sys.executable} -c 'import playwright'", 8).returncode == 0
-        _PW_CACHE["t"] = time.time()
-    return _PW_CACHE["v"]
-
 def get_tools_status():
     return {
         "claude_cli": bool(CLAUDE_BIN or shutil.which("claude")),
@@ -2506,16 +2184,12 @@ def get_tools_status():
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "blender": bool(shutil.which("blender")),
         "remotion": os.path.isdir(os.path.join(WORKDIR, "remotion-starter", "node_modules")),
-        "playwright": _cached_playwright_ok(),
+        "playwright": bool(_sh(f"{sys.executable} -c 'import playwright'", 5).returncode == 0),
         "skills_count": len(list_installed_skills()),
         "gpu": GPU_INFO,
         "local_models": list(LOCAL_MODELS),
         "env": ENV_NAME,
         "freebuff": get_freebuff_status(),
-        "free_gateways": {
-            "opencode_zen": len(OPENCODE_MODELS),
-            "kilo": len(KILO_MODELS),
-        },
     }
 
 def format_memory_block(mem_list, max_chars: int = 900):
@@ -2603,7 +2277,6 @@ STATE_REV = {"v": 1}
 PRICE_TABLE = [
     ("local/", (0.0, 0.0)),
     ("opencode/", (0.0, 0.0)),
-    ("kilo/", (0.0, 0.0)),
     # Anthropic Claude (platform.claude.com/docs/en/about-claude/pricing)
     ("fable-5-2", (8.0, 40.0)),
     ("mythos-5-2", (8.0, 40.0)),
@@ -2721,7 +2394,7 @@ PRICE_TABLE = [
 
 def get_price(model_id: str):
     low = model_id.lower()
-    if low.startswith(("freebuff/", "kilo/")):
+    if low.startswith("freebuff/"):
         return (0.0, 0.0)
     if low.startswith("opencode/") and ("free" in low or "big-pickle" in low or "x-preview" in low):
         return (0.0, 0.0)
@@ -2738,8 +2411,6 @@ def get_provider(model_id: str) -> str:
         return "local-gpu"
     if model_id.startswith("opencode/"):
         return "opencode-free"
-    if model_id.startswith("kilo/"):
-        return "kilo-free"
     if "/" in model_id:
         return model_id.split("/")[0].lower()
     low = model_id.lower()
@@ -2761,8 +2432,6 @@ def get_brand_name(model_id: str) -> str:
         return "Local GPU"
     if low.startswith("opencode/"):
         return "OpenCode"
-    if low.startswith("kilo/"):
-        return "Kilo"
     if "gemini" in low:
         return "Gemini"
     if "claude" in low:
@@ -2775,16 +2444,13 @@ def get_brand_name(model_id: str) -> str:
         return "Qwen"
     return "Adda"
 
-_O_SERIES_RE = re.compile(r"(?<![a-z0-9])o[134](?![a-z0-9])")
-
 def get_model_profile(model_id: str) -> dict:
     m = model_id.lower()
     norm = m.replace(".", "-").replace("_", "-")
-    is_o_series = bool(_O_SERIES_RE.search(norm))
     # Max output tokens per single API call (1M/1.1M is context window; auto-continue handles even longer outputs)
     if any(k in norm for k in ("gpt-6", "gpt-5")):
         max_out = 128000
-    elif is_o_series or "x-preview" in norm:
+    elif any(k in norm for k in ("o1", "o3", "o4", "x-preview")):
         max_out = 100000
     elif any(k in norm for k in ("fable", "mythos", "opus-5-5", "sonnet-5-5", "haiku-5-5")):
         max_out = 128000
@@ -2796,15 +2462,13 @@ def get_model_profile(model_id: str) -> dict:
         max_out = 65536
     elif norm.startswith("local/"):
         max_out = 16384
-    elif norm.startswith(("opencode/", "kilo/")):
-        max_out = 32768
     elif any(k in norm for k in ("qwen", "grok", "mistral", "kimi")):
         max_out = 32768
     else:
         max_out = 32768
 
     # Temperature rules per model family
-    if is_o_series or any(k in norm for k in ("gpt-5-codex", "gpt-6")):
+    if any(k in norm for k in ("o1", "o3", "o4", "gpt-5-codex", "gpt-6")):
         temp_min, temp_max, temp_def, supports_temp = 1.0, 1.0, None, False
     elif "claude" in norm and any(k in norm for k in ("4-5", "4-6", "4-7", "4-8", "5", "fable", "mythos", "opus-4", "sonnet-4", "haiku-4")):
         temp_min, temp_max, temp_def, supports_temp = 0.0, 1.0, None, False
@@ -2815,7 +2479,7 @@ def get_model_profile(model_id: str) -> dict:
     else:
         temp_min, temp_max, temp_def, supports_temp = 0.0, 2.0, 0.7, True
 
-    use_completion_tokens = is_o_series or any(k in norm for k in ("gpt-5", "gpt-6"))
+    use_completion_tokens = any(k in norm for k in ("o1", "o3", "o4", "gpt-5", "gpt-6"))
     return {
         "max_output": max_out,
         "supports_temp": supports_temp,
@@ -2825,117 +2489,39 @@ def get_model_profile(model_id: str) -> dict:
         "token_param": "max_completion_tokens" if use_completion_tokens else "max_tokens",
     }
 
-KILO_BASE_URL = "https://api.kilo.ai/api/gateway"
-KILO_KEY = "anonymous"          # the Kilo gateway serves its free models without any account
-FREE_MODEL_META = {}            # full id -> {"name","ctx","tools","reasoning","rank"}
-
-# Ordered "how frontier is it" hints (substring of the lower-cased model id -> score). Higher = better.
-_FRONTIER_HINTS = [
-    ("nemotron-3-ultra", 100), ("kimi-k3", 99), ("glm-5.3", 98), ("qwen4-max", 97), ("glm-5", 96), ("kimi-k2.5", 95),
-    ("deepseek-v4.1", 95), ("deepseek-v4", 94), ("minimax-m3", 93), ("ring-2.6-1t", 92), ("qwen3.6-plus", 91),
-    ("mimo-v2.6", 90), ("mimo-v2-pro", 90), ("minimax-m2.5", 89), ("mimo-v2.5", 88), ("grok-code", 87), ("step-5", 86),
-    ("big-pickle", 86), ("longcat-2.5", 85), ("nemotron-3.5-super", 85), ("nemotron-3-super", 84), ("flint", 83),
-    ("hy4", 82), ("hy3", 80), ("glm-4.7", 80), ("minimax-m2.1", 79), ("muse-spark", 78), ("laguna", 77),
-    ("trinity-large", 76), ("subq-savant", 75), ("kilo-auto/free", 74), ("openrouter/free", 70), ("longcat", 70),
-    ("nemotron-3.5", 68), ("nemotron", 65), ("mimo", 64), ("ling-3", 60),
-]
-
-def free_model_rank(model_id: str) -> int:
-    low = (model_id or "").lower()
-    for key, sc in _FRONTIER_HINTS:
-        if key in low:
-            return sc
-    return 40
-
-def _http_json(url, headers=None, timeout=8):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
 def fetch_opencode_free_models():
     fallback = [
+        "opencode/deepseek-v4.1-flash-free",
         "opencode/deepseek-v4-flash-free",
+        "opencode/nemotron-3.5-lightning-free",
         "opencode/big-pickle",
         "opencode/mimo-v2.5-free",
         "opencode/nemotron-3-ultra-free",
         "opencode/x-preview-f-free",
     ]
     try:
-        data = _http_json(OPENCODE_BASE_URL + "/models", {"Authorization": "Bearer public"})
+        req = urllib.request.Request(
+            OPENCODE_BASE_URL + "/models",
+            headers={"Authorization": "Bearer public", "User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        items = data.get("data") or []
         found = []
-        for it in data.get("data") or []:
+        for it in items:
             mid = it.get("id", "")
             low = mid.lower()
             if not mid:
                 continue
-            outm = (it.get("modalities") or {}).get("output") or ["text"]
-            if "text" not in outm or any(x not in ("text",) for x in outm):
-                continue   # skip decision/image/audio-only entries
-            price = (((it.get("cost") or {}).get("text") or {}).get("input") or {}).get("price")
-            if "free" in low or mid in ("big-pickle", "grok-code") or price == 0:
-                tools_ok = ((it.get("capabilities") or {}).get("tools") or {}).get("supported", True)
-                if not tools_ok:
-                    continue
-                full = "opencode/" + mid
-                FREE_MODEL_META[full] = {
-                    "name": it.get("name") or mid,
-                    "ctx": int((it.get("limit") or {}).get("context") or 0),
-                    "tools": bool(tools_ok),
-                    "reasoning": bool(((it.get("capabilities") or {}).get("reasoning") or {}).get("supported")),
-                    "rank": free_model_rank(mid),
-                }
-                found.append(full)
-        found = sorted(set(found), key=lambda m: (-free_model_rank(m), m))[:45]
+            if "free" in low or mid in ("big-pickle", "grok-code", "x-preview-f-free"):
+                found.append("opencode/" + mid)
         return found if found else fallback
     except Exception:
         return fallback
 
-def fetch_kilo_free_models():
-    """Kilo Code gateway: free frontier models (Nemotron Ultra, GLM, Flint, …) with NO login, NO API key."""
-    fallback = ["kilo/kilo-auto/free", "kilo/nvidia/nemotron-3-ultra-550b-a55b:free", "kilo/z-ai/glm-5.3:free"]
-    try:
-        data = _http_json(KILO_BASE_URL + "/models", timeout=10)
-        found = []
-        for it in data.get("data") or []:
-            mid = it.get("id", "")
-            if not mid or mid.startswith("~"):
-                continue
-            arch = it.get("architecture") or {}
-            if (arch.get("output_modalities") or ["text"]) != ["text"]:
-                continue
-            pr = it.get("pricing") or {}
-            zero = str(pr.get("prompt", "1")) in ("0", "0.0") and str(pr.get("completion", "1")) in ("0", "0.0")
-            if not (zero and (mid.endswith(":free") or mid.endswith("-free") or mid == "kilo-auto/free")):
-                continue
-            if "tools" not in (it.get("supported_parameters") or []):
-                continue
-            full = "kilo/" + mid
-            FREE_MODEL_META[full] = {
-                "name": it.get("name") or mid,
-                "ctx": int(it.get("context_length") or 0),
-                "tools": True,
-                "reasoning": "reasoning" in (it.get("supported_parameters") or []),
-                "rank": free_model_rank(mid),
-            }
-            found.append(full)
-        found = sorted(set(found), key=lambda m: (-free_model_rank(m), m))[:30]
-        return found if found else fallback
-    except Exception:
-        return fallback
-
-FREEBUFF_MODELS = [
-    "freebuff/auto-free",
-    "freebuff/buffy-coder-free",
-]
+FREEBUFF_MODELS = []  # Removed: use Freebuff directly in its own terminal/Desktop app
 OPENCODE_MODELS = fetch_opencode_free_models()
-KILO_MODELS = fetch_kilo_free_models()
-FREE_GATEWAY_MODELS = sorted(set(OPENCODE_MODELS + KILO_MODELS), key=lambda m: (-free_model_rank(m), m))
-_seen_models = set()
-ALL_MODELS = []
-for _m in list(MODELS) + FREEBUFF_MODELS + list(LOCAL_MODELS) + KILO_MODELS + OPENCODE_MODELS:
-    if _m not in _seen_models:
-        _seen_models.add(_m)
-        ALL_MODELS.append(_m)
+ALL_MODELS = MODELS + [m for m in FREEBUFF_MODELS if m not in MODELS] + [m for m in LOCAL_MODELS if m not in MODELS and m not in FREEBUFF_MODELS] + [m for m in OPENCODE_MODELS if m not in MODELS and m not in FREEBUFF_MODELS and m not in LOCAL_MODELS]
 
 # --- Persistent State ---
 def default_state():
@@ -3038,9 +2624,7 @@ def get_client_for_model(model_id: str, cfg: dict):
         return OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama", timeout=300.0), model_id.split("/", 1)[1]
     if model_id.startswith("opencode/"):
         key = (cfg.get("opencodeKey") or "public").strip() or "public"
-        return OpenAI(base_url=OPENCODE_BASE_URL, api_key=key, timeout=60.0, max_retries=1), model_id.split("/", 1)[1]
-    if model_id.startswith("kilo/"):
-        return OpenAI(base_url=KILO_BASE_URL, api_key=KILO_KEY, timeout=90.0, max_retries=1), model_id.split("/", 1)[1]
+        return OpenAI(base_url=OPENCODE_BASE_URL, api_key=key, timeout=25.0), model_id.split("/", 1)[1]
     if client is None:
         key = (cfg.get("opencodeKey") or "public").strip() or "public"
         return OpenAI(base_url=OPENCODE_BASE_URL, api_key=key, timeout=30.0), (model_id.split("/", 1)[1] if "/" in model_id else model_id)
@@ -3141,8 +2725,6 @@ def call_llm(api_client, real_model: str, full_model_id: str, messages: list, ra
                     candidates.insert(idx + 1, parsed)
                     idx += 1
                     continue
-            if any(k in low for k in ("429", "rate limit", "rate-limit", "freeusagelimit", "401", "403", "unauthorized", "invalid api key", "connection error", "timed out", "timeout", "503", "502", "overloaded", "temporarily")):
-                raise   # not a parameter problem — let the caller fail over to another model
             if idx + 1 < len(candidates):
                 idx += 1
                 continue
@@ -3246,8 +2828,6 @@ def exec_work_tool(name: str, args: dict) -> str:
             return f"exit_code={r.returncode}\n{out[:12000]}"
         if name == "read_file":
             fp = resolve_ws_path(args.get("path", ""))
-            if os.path.basename(fp) in SECRET_FILES:
-                return "Tool error: this file holds access secrets and is not readable."
             with open(fp, encoding="utf-8", errors="replace") as f:
                 return f.read(24000)
         if name == "write_file":
