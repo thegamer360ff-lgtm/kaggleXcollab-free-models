@@ -47,6 +47,7 @@ PAGE = PAGE_HEAD + r"""</head>
     <div class="engine-pills" id="enginePills">
       <button class="eng-pill active" data-eng="opencode">OpenCode CLI</button>
       <button class="eng-pill" data-eng="claude">Claude Code CLI</button>
+      <button class="eng-pill" data-eng="kilo">Kilo Code CLI</button>
       <button class="eng-pill" data-eng="native">Native Agent</button>
     </div>
     <div id="editBanner"><span>Editing prompt · Send to regenerate</span><button type="button" id="editCancelBtn">Cancel</button></div>
@@ -1042,7 +1043,7 @@ function syncModeLock() {
     b.classList.toggle('active', isThis);
     b.classList.toggle('hidden', locked && !isThis);
   });
-  const engLabel = workEngine === 'freebuff' ? 'Freebuff' : workEngine === 'opencode' ? 'OpenCode CLI' : workEngine === 'claude' ? 'Claude Code CLI' : 'Native Agent';
+  const engLabel = workEngine === 'freebuff' ? 'Freebuff' : workEngine === 'opencode' ? 'OpenCode CLI' : workEngine === 'claude' ? 'Claude Code CLI' : workEngine === 'kilo' ? 'Kilo Code CLI' : 'Native Agent';
   $('t').placeholder = mode === 'work' ? `Give a task (${engLabel})...` : "What's next?";
 }
 
@@ -2977,6 +2978,24 @@ setInterval(poll, 1600);
                         mode = "cli_finished"
                     elif cli_err == "FREEBUFF_NOT_LOGGED_IN":
                         emit({"type": "error", "error": "Freebuff login required. Open Link #2 (Freebuff 1-Tap Login) printed in your notebook cell output to sign in once, then send your task again."})
+                        mode = "cli_finished"
+                    else:
+                        emit({"type": "tool", "label": f"↻ {cli_err}", "kind": "step", "output": "Continuing seamlessly with Native Agent."})
+                elif mode == "work" and work_engine == "kilo":
+                    last_user_text = ""
+                    for _m in reversed(messages):
+                        if _m.get("role") == "user":
+                            _c = _m.get("content", "")
+                            if isinstance(_c, list):
+                                last_user_text = " ".join(x.get("text", "") for x in _c if isinstance(x, dict) and x.get("type") == "text")
+                            else:
+                                last_user_text = str(_c)
+                            break
+                    k_prompt = ((extra_sys + "\n\n") if extra_sys else "") + last_user_text
+                    cli_res, cli_err = run_kilo_cli(k_prompt, emit, is_stopped, cwd=WORKDIR)
+                    if cli_res is not None:
+                        in_tok = max(len(k_prompt) // 4, 1)
+                        out_tok = max(len(cli_res) // 4, 1)
                         mode = "cli_finished"
                     else:
                         emit({"type": "tool", "label": f"↻ {cli_err}", "kind": "step", "output": "Continuing seamlessly with Native Agent."})

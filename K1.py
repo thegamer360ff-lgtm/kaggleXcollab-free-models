@@ -1118,6 +1118,49 @@ def fb_bridge_ensure(cwd=None):
         time.sleep(0.3)
     return True, ""
 
+
+def run_kilo_cli(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
+    kb = shutil.which("kilo") or shutil.which("kilocode")
+    if not kb:
+        return None, "Kilo Code CLI is not installed."
+    emit({"type": "status", "text": "Running Kilo Code CLI..."})
+    try:
+        proc = sp.Popen(
+            [kb, "run", prompt],
+            cwd=cwd or WORKDIR,
+            stdout=sp.PIPE,
+            stderr=sp.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        out_chunks = []
+        t0 = time.time()
+        for ln in iter(proc.stdout.readline, ""):
+            if is_stopped():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            if time.time() - t0 > timeout_s:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                break
+            clean = _strip_ansi(ln)
+            if clean:
+                out_chunks.append(clean)
+                emit({"type": "token", "text": clean})
+        proc.stdout.close()
+        proc.wait(timeout=10)
+        full = "".join(out_chunks).strip()
+        if not full:
+            return None, "Kilo Code CLI returned no output (sign in via `kilo` in terminal once if needed)."
+        return "", None
+    except Exception as e:
+        return None, f"Kilo Code CLI error: {e}"
+
 def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
     return None, 'Freebuff wrapper disabled to protect your account (Freebuff prohibits third-party GUI wrappers and issues strikes). Use OpenCode CLI, Claude Code CLI, Aider, or Native Agent instead.'
     if not ok:
@@ -1684,6 +1727,24 @@ def _run_setup_all():
             _log_rt(f"{'✓' if fb_p else '⚠'} Freebuff CLI: {fb_p or 'not installed (needs Node 18+)'}")
         except Exception as e:
             _log_rt(f"⚠ Freebuff setup note: {e}")
+
+    # 3b) Kilo Code CLI & Aider CLI (safe, open-source, free-tier friendly)
+    if INSTALL_KILO_CLI:
+        try:
+            _log_rt("⏳ Checking Kilo Code CLI...")
+            _kb = ensure_kilo_cli()
+            SETUP_STATUS["kilo"] = bool(_kb)
+            _log_rt(f"{'✓' if _kb else '⚠'} Kilo Code CLI: {_kb or 'not installed'}")
+        except Exception as e:
+            _log_rt(f"⚠ Kilo Code CLI note: {e}")
+    if INSTALL_AIDER:
+        try:
+            _log_rt("⏳ Checking Aider CLI...")
+            _ab = ensure_aider_cli()
+            SETUP_STATUS["aider"] = bool(_ab)
+            _log_rt(f"{'✓' if _ab else '⚠'} Aider CLI: {_ab or 'not installed'}")
+        except Exception as e:
+            _log_rt(f"⚠ Aider CLI note: {e}")
 
     # 4) Skills (dataset + 20 GitHub animation/3D/2.5D/2D repos)
     if INSTALL_DATASET_SKILLS or INSTALL_GITHUB_SKILLS:
