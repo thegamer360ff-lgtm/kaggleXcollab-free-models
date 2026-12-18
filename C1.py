@@ -27,13 +27,35 @@ IS_COLAB = os.path.isdir("/content")
 IS_KAGGLE = False
 ENV_NAME = "colab" if IS_COLAB else "local"
 
+# Auto-mount Google Drive inside Colab when running in an interactive notebook cell (%run / exec)
+if IS_COLAB:
+    if os.path.isdir("/content/drive/MyDrive"):
+        print("✓ Google Drive already mounted at /content/drive", flush=True)
+    else:
+        try:
+            _ip = None
+            try:
+                _ip = get_ipython()  # noqa: F821
+            except NameError:
+                _ip = None
+            if _ip is not None:
+                from google.colab import drive as _gd
+                print("⏳ Mounting Google Drive (approve popup)...", flush=True)
+                _gd.mount("/content/drive")
+                if os.path.isdir("/content/drive/MyDrive"):
+                    print("✓ Google Drive mounted at /content/drive", flush=True)
+            else:
+                print("ℹ To auto-mount Drive in this same cell, run with `%run full_colab.py` instead of `!python full_colab.py`.", flush=True)
+        except Exception as _gde:
+            print(f"⚠ Google Drive auto-mount skipped: {_gde}", flush=True)
+
 PROXY_URL = os.environ.get("MODEL_PROXY_URL", "").strip()
 PROXY_KEY = os.environ.get("MODEL_PROXY_API_KEY", "").strip()
 HAS_KAGGLE_PROXY = bool(PROXY_URL and PROXY_KEY)
 client = OpenAI(base_url=PROXY_URL, api_key=PROXY_KEY, timeout=180.0) if HAS_KAGGLE_PROXY else None
 MODELS = [m.strip() for m in os.environ.get("LLMS_AVAILABLE", "").split(",") if m.strip()] if HAS_KAGGLE_PROXY else []
 if not HAS_KAGGLE_PROXY:
-    print(f"ℹ Running in {ENV_NAME.upper()} mode (no Kaggle proxy) — using OpenCode Free, Local GPU (Ollama), and Freebuff.", flush=True)
+    print(f"ℹ Running in {ENV_NAME.upper()} mode (no Kaggle proxy) — using OpenCode Free, Kilo Code CLI, and Local GPU (Ollama).", flush=True)
 
 WORKDIR = "/kaggle/working" if IS_KAGGLE else ("/content/adda_workspace" if IS_COLAB else os.getcwd())
 os.makedirs(WORKDIR, exist_ok=True)
@@ -1717,7 +1739,18 @@ def ensure_aider_cli():
     p = shutil.which("aider")
     if p:
         return p
-    _sh_live(f"{sys.executable} -m pip install -q aider-chat", "Installing Aider CLI (free open-source agent)", timeout=300)
+    # Isolated install via uv (avoids Colab numpy source-build failure on Python 3.12/3.13)
+    uv = shutil.which("uv")
+    if not uv:
+        _sh_live(f"{sys.executable} -m pip install -q --prefer-binary uv", "Installing uv for isolated Aider setup", timeout=60)
+        uv = shutil.which("uv")
+    if uv:
+        _sh_live(f'"{uv}" tool install --python 3.12 --force aider-chat', "Installing Aider CLI (isolated Python 3.12)", timeout=180)
+        os.environ["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")
+        p = shutil.which("aider")
+        if p:
+            return p
+    _sh_live(f"{sys.executable} -m pip install -q --prefer-binary --only-binary=numpy aider-chat", "Installing Aider CLI (binary wheels only)", timeout=120)
     return shutil.which("aider")
 
 def ensure_kilo_cli():

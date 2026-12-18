@@ -33,7 +33,7 @@ HAS_KAGGLE_PROXY = bool(PROXY_URL and PROXY_KEY)
 client = OpenAI(base_url=PROXY_URL, api_key=PROXY_KEY, timeout=180.0) if HAS_KAGGLE_PROXY else None
 MODELS = [m.strip() for m in os.environ.get("LLMS_AVAILABLE", "").split(",") if m.strip()] if HAS_KAGGLE_PROXY else []
 if not HAS_KAGGLE_PROXY:
-    print(f"ℹ Running in {ENV_NAME.upper()} mode (no Kaggle proxy) — using OpenCode Free, Local GPU (Ollama), and Freebuff.", flush=True)
+    print(f"ℹ Running in {ENV_NAME.upper()} mode (no Kaggle proxy) — using OpenCode Free, Kilo Code CLI, and Local GPU (Ollama).", flush=True)
 
 WORKDIR = "/kaggle/working" if IS_KAGGLE else ("/content/adda_workspace" if IS_COLAB else os.getcwd())
 os.makedirs(WORKDIR, exist_ok=True)
@@ -1717,7 +1717,18 @@ def ensure_aider_cli():
     p = shutil.which("aider")
     if p:
         return p
-    _sh_live(f"{sys.executable} -m pip install -q aider-chat", "Installing Aider CLI (free open-source agent)", timeout=300)
+    # Isolated install via uv (avoids Colab numpy source-build failure on Python 3.12/3.13)
+    uv = shutil.which("uv")
+    if not uv:
+        _sh_live(f"{sys.executable} -m pip install -q --prefer-binary uv", "Installing uv for isolated Aider setup", timeout=60)
+        uv = shutil.which("uv")
+    if uv:
+        _sh_live(f'"{uv}" tool install --python 3.12 --force aider-chat', "Installing Aider CLI (isolated Python 3.12)", timeout=180)
+        os.environ["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")
+        p = shutil.which("aider")
+        if p:
+            return p
+    _sh_live(f"{sys.executable} -m pip install -q --prefer-binary --only-binary=numpy aider-chat", "Installing Aider CLI (binary wheels only)", timeout=120)
     return shutil.which("aider")
 
 def ensure_kilo_cli():
