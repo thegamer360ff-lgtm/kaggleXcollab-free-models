@@ -2275,6 +2275,8 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def allowed(self):
+        if self.path.split("?", 1)[0] == "/gdrive_callback" and f"state={ACCESS_TOKEN}" in self.path:
+            return True
         tok = self._query_token() or self.headers.get("X-Auth-Token", "") or self._cookie_token()
         if tok and secrets.compare_digest(tok.encode(), ACCESS_TOKEN.encode()):
             return True
@@ -2356,37 +2358,59 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/tools_status":
             self.reply(json.dumps(get_tools_status()))
         elif path == "/gdrive_auth":
+            _cid, _csec = _gd_load_oauth_client()
+            _redir_uri = (GDRIVE_STATE.get("public_url", "").rstrip("/") + "/gdrive_callback") if GDRIVE_STATE.get("public_url") else ""
+            _has_oauth = bool(_cid and _csec)
             page = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Google Drive Connect</title>
+<title>Continue with Google — Drive Backup</title>
 <style>
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e0f12;color:#ececf1;font-family:system-ui,-apple-system,sans-serif;padding:20px;box-sizing:border-box}
-.card{width:100%;max-width:460px;background:#16181d;border:1px solid #2b2f3a;border-radius:16px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+.card{width:100%;max-width:440px;background:#16181d;border:1px solid #2b2f3a;border-radius:16px;padding:26px 24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
 h1{font-size:20px;margin:0 0 8px}
-p{color:#a1a7b3;font-size:13.5px;line-height:1.5;margin:0 0 14px}
-.btn{display:inline-flex;align-items:center;justify-content:center;width:100%;box-sizing:border-box;padding:11px 16px;border-radius:10px;border:1px solid #3b82f6;background:#2563eb;color:#fff;font-weight:600;font-size:14px;cursor:pointer;margin-top:8px}
-.btn.sec{background:#1f232b;border-color:#323846;color:#d6dae3}
-.inp{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #323846;background:#0e1015;color:#ececf1;font-size:13px;margin-top:6px}
-.ok{background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.35);color:#86efac;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:12px}
-.wait{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);color:#fcd34d;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:12px}
+p{color:#a1a7b3;font-size:13.5px;line-height:1.5;margin:0 0 16px}
+.gbtn{display:inline-flex;align-items:center;justify-content:center;gap:10px;width:100%;box-sizing:border-box;padding:12px 16px;border-radius:10px;border:1px solid #dadce0;background:#fff;color:#1f1f1f;font-weight:600;font-size:14.5px;cursor:pointer;text-decoration:none;transition:.15s}
+.gbtn:hover{background:#f1f3f4}
+.btn{display:inline-flex;align-items:center;justify-content:center;width:100%;box-sizing:border-box;padding:10px 14px;border-radius:10px;border:1px solid #323846;background:#1f232b;color:#d6dae3;font-weight:500;font-size:13px;cursor:pointer;margin-top:8px}
+.inp{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid #323846;background:#0e1015;color:#ececf1;font-size:12.5px;margin-top:5px}
+.ok{background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.35);color:#86efac;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:14px}
+.wait{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);color:#fcd34d;padding:10px 12px;border-radius:10px;font-size:12.5px;margin-bottom:14px;line-height:1.45}
+details{margin-top:14px;border-top:1px solid #262a34;padding-top:10px}
+summary{cursor:pointer;font-size:12px;color:#9aa0a6;user-select:none}
+code{background:#0e1015;padding:2px 6px;border-radius:5px;font-size:11px;word-break:break-all;color:#93c5fd}
 </style></head><body><div class="card">
-<h1>Google Drive Connect &amp; Auto-Backup</h1>
-<p>Connect once to create a new auto-numbered session folder (e.g. <b>Adda (1) 2026-12-18 16-30</b>) and back up all inputs, outputs &amp; chats every <b>2 minutes</b>.</p>
+<h1>Google Drive Connect</h1>
+<p>Sign in with Google to auto-create a numbered folder (e.g. <b>Adda (1) 2026-12-18 16-30</b>) and back up everything every <b>2 minutes</b>.</p>
 <div id="st" class="wait">Checking status...</div>
-<button id="colabBtn" class="btn" onclick="connectColab()" style="display:none">1-Click Mount Google Drive (Colab)</button>
-<div id="tokBox" style="margin-top:12px">
-  <label style="font-size:12px;color:#9aa0a6">Drive OAuth Access Token (for Kaggle / API mode):</label>
-  <input id="tokInp" class="inp" type="password" placeholder="Paste ya29... Google Drive access token">
-  <button class="btn sec" onclick="connectToken()">Connect with Access Token</button>
-</div>
-<button id="syncBtn" class="btn sec" onclick="syncNow()" style="display:none">Sync Now</button>
+<button id="googleBtn" class="gbtn" onclick="continueWithGoogle()">
+  <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.4 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.5 5.8c4.4-4 7.1-10 7.1-17.5z"/><path fill="#FBBC05" d="M10.5 28.7c-.5-1.4-.8-3-.8-4.7s.3-3.3.8-4.7l-7.9-6.1C1 16.4 0 20.1 0 24s1 7.6 2.6 10.8l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.7-2.1 15.6-5.7l-7.5-5.8c-2.1 1.4-4.8 2.2-8.1 2.2-6.3 0-11.6-3.9-13.5-9.5l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>
+  Continue with Google
+</button>
+<button id="syncBtn" class="btn" onclick="syncNow()" style="display:none">Sync Now</button>
+
+<details id="oauthSetup">
+  <summary>One-time Google OAuth Setup (for Kaggle)</summary>
+  <p style="font-size:12px;margin:8px 0 6px">In Google Cloud Console → APIs &amp; Services → Credentials → Create OAuth Client ID (Web), add this Redirect URI:</p>
+  <code id="redirCode">__REDIR__</code>
+  <input id="cidInp" class="inp" type="text" placeholder="Google OAuth Client ID">
+  <input id="csecInp" class="inp" type="password" placeholder="Google OAuth Client Secret">
+  <button class="btn" onclick="saveClient()">Save &amp; Enable Continue with Google</button>
+</details>
+
+<details>
+  <summary>Advanced: Paste ya29... Access Token directly</summary>
+  <input id="tokInp" class="inp" type="password" placeholder="Paste ya29... access token">
+  <button class="btn" onclick="connectToken()">Connect with Token</button>
+</details>
 </div>
 <script>
 const K = new URLSearchParams(location.search).get('k') || '';
+const HAS_OAUTH = __HAS_OAUTH__;
+let CUR_ENV = '';
 async function refresh(){
   const r = await fetch('/gdrive_status?k=' + encodeURIComponent(K));
   const d = await r.json();
+  CUR_ENV = d.env || '';
   const st = document.getElementById('st');
-  document.getElementById('colabBtn').style.display = d.env === 'colab' ? 'inline-flex' : 'none';
   document.getElementById('syncBtn').style.display = d.connected ? 'inline-flex' : 'none';
   if (d.connected){
     const ago = d.last_sync ? (' · Last sync: ' + new Date(d.last_sync * 1000).toLocaleTimeString()) : '';
@@ -2397,18 +2421,44 @@ async function refresh(){
     st.textContent = d.last_error;
   } else {
     st.className = 'wait';
-    st.textContent = d.env === 'colab' ? 'Click below to mount Google Drive.' : 'Paste your Google Drive OAuth access token to connect.';
+    st.textContent = CUR_ENV === 'colab'
+      ? 'Ready — tap Continue with Google to mount Drive.'
+      : (HAS_OAUTH ? 'Ready — tap Continue with Google to sign in.' : 'For Kaggle: complete the 1-time OAuth Setup below, then tap Continue with Google.');
   }
 }
-async function connectColab(){
-  document.getElementById('st').textContent = 'Mounting Google Drive... check Colab prompt if shown.';
-  await fetch('/gdrive_connect_colab?k=' + encodeURIComponent(K), {method:'POST'});
-  refresh();
+async function continueWithGoogle(){
+  const st = document.getElementById('st');
+  if (CUR_ENV === 'colab'){
+    st.textContent = 'Opening Google Drive mount...';
+    await fetch('/gdrive_connect_colab?k=' + encodeURIComponent(K), {method:'POST'});
+    refresh();
+    return;
+  }
+  const r = await fetch('/gdrive_oauth_start?k=' + encodeURIComponent(K));
+  const d = await r.json();
+  if (d.url){
+    location.href = d.url;
+  } else {
+    document.getElementById('oauthSetup').open = true;
+    st.className = 'wait';
+    st.textContent = d.error || 'Open One-time Google OAuth Setup below first.';
+  }
+}
+async function saveClient(){
+  const cid = document.getElementById('cidInp').value.trim();
+  const csec = document.getElementById('csecInp').value.trim();
+  const r = await fetch('/gdrive_save_client?k=' + encodeURIComponent(K), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({client_id: cid, client_secret: csec})});
+  const d = await r.json();
+  if (d.ok){
+    document.getElementById('st').className = 'ok';
+    document.getElementById('st').textContent = 'Saved ✓ — Now tap Continue with Google!';
+  } else {
+    document.getElementById('st').textContent = d.error || 'Save failed';
+  }
 }
 async function connectToken(){
   const token = document.getElementById('tokInp').value.trim();
   if (!token) return;
-  document.getElementById('st').textContent = 'Connecting to Google Drive...';
   await fetch('/gdrive_connect_token?k=' + encodeURIComponent(K), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
   refresh();
 }
@@ -2419,9 +2469,22 @@ async function syncNow(){
 }
 refresh();
 setInterval(refresh, 5000);
-</script></body></html>"""
+</script></body></html>""".replace("__REDIR__", _redir_uri or "Wait for tunnel...").replace("__HAS_OAUTH__", "true" if _has_oauth else "false")
             _hdrs = [("Set-Cookie", f"adda_auth={ACCESS_TOKEN}; Path=/; Max-Age=2592000; SameSite=Lax")] if qtok else None
             self.reply(page, "text/html; charset=utf-8", 200, _hdrs)
+        elif path == "/gdrive_oauth_start":
+            u, err = gdrive_build_auth_url()
+            self.reply(json.dumps({"ok": bool(u), "url": u or "", "error": err}, ensure_ascii=False))
+        elif path == "/gdrive_callback":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            params = urllib.parse.parse_qs(qs)
+            code = (params.get("code") or [""])[0]
+            res = gdrive_exchange_code(code) if code else {"ok": False, "error": "Missing authorization code."}
+            if res.get("connected"):
+                body = f"<html><body style='background:#0e0f12;color:#86efac;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh'><div><h2>Google Drive Connected ✓</h2><p style='color:#d6dae3'>Folder: <b>{res.get('folder_name','')}</b> · Auto-backup every 2 min.</p><p><a href='/?u={USER_ID}&k={ACCESS_TOKEN}' style='color:#60a5fa'>Back to Adda →</a></p></div></body></html>"
+            else:
+                body = f"<html><body style='background:#0e0f12;color:#fcd34d;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh'><div><h2>Drive Connection Failed</h2><p>{res.get('error','Unknown error')}</p><p><a href='/gdrive_auth?k={ACCESS_TOKEN}' style='color:#60a5fa'>Try again →</a></p></div></body></html>"
+            self.reply(body, "text/html; charset=utf-8")
         elif path == "/gdrive_status":
             self.reply(json.dumps(gdrive_status(), ensure_ascii=False))
         elif path == "/gdrive_files":
@@ -2636,6 +2699,9 @@ setInterval(poll, 1600);
         _pp = self.path.split("?", 1)[0]
         if _pp == "/gdrive_connect_colab":
             self.reply(json.dumps(gdrive_connect_colab(), ensure_ascii=False))
+            return
+        if _pp == "/gdrive_save_client":
+            self.reply(json.dumps(gdrive_save_oauth_client(q.get("client_id", ""), q.get("client_secret", "")), ensure_ascii=False))
             return
         if _pp == "/gdrive_connect_token":
             self.reply(json.dumps(gdrive_connect_token(q.get("token", "")), ensure_ascii=False))
@@ -3141,6 +3207,7 @@ for _t_try in range(1, 4):
         time.sleep(2.5)
 if not url:
     raise RuntimeError("Failed to open public tunnel after 3 attempts. Re-run Part 2.")
+GDRIVE_STATE["public_url"] = url.rstrip("/")
 magic_url = f"{url.rstrip('/')}/?u={USER_ID}&k={ACCESS_TOKEN}"
 fb_auth_url = f"{url.rstrip('/')}/freebuff_auth?k={ACCESS_TOKEN}"
 gd_auth_url = f"{url.rstrip('/')}/gdrive_auth?k={ACCESS_TOKEN}"
