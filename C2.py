@@ -119,7 +119,7 @@ PAGE = PAGE_HEAD + r"""</head>
     <button class="pill-dark" id="footSettings" aria-label="Settings">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72 1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
     </button>
-    <button class="pill-blue" id="footUsageBadge" style="flex:1;justify-content:center">Baki: $10.00</button>
+    <button class="pill-blue" id="footUsageBadge" style="flex:1;justify-content:center">Left: $10.00</button>
     <button class="pill-blue" id="footNewChat">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
       Chat
@@ -147,6 +147,13 @@ PAGE = PAGE_HEAD + r"""</head>
           <button type="button" class="theme-btn" data-th="midnight"><span class="th-sw th-midnight"></span>Midnight</button>
           <button type="button" class="theme-btn" data-th="emerald"><span class="th-sw th-emerald"></span>Olive</button>
           <button type="button" class="theme-btn" data-th="cream"><span class="th-sw th-cream"></span>Cream</button>
+        </div>
+        <div style="margin-top:12px">
+          <label class="set-lbl" id="langLbl" for="langSel">Language</label>
+          <select class="set-inp" id="langSel">
+            <option value="en">English (Default)</option>
+            <option value="bn">বাংলা (Bangla)</option>
+          </select>
         </div>
       </div>
       <div class="set-section">
@@ -440,7 +447,7 @@ $('shade').onclick = closeOverlays;
 function resolveModel() {
   if (!modelList.length) return '';
   if (selectedModel === 'auto') {
-    const kagglePaid = modelList.filter(x => x.provider !== 'opencode-free' && x.provider !== 'local-gpu');
+    const kagglePaid = modelList.filter(x => x.provider !== 'opencode-free' && x.provider !== 'local-gpu' && x.provider !== 'kilo-free');
     const localGpu = modelList.filter(x => x.provider === 'local-gpu');
     const pool = kagglePaid.length ? kagglePaid : (localGpu.length ? localGpu : modelList);
     return pool.slice().sort((a,b) => b.max_output - a.max_output)[0].id;
@@ -464,7 +471,7 @@ function updateBadges() {
   $('pickName').textContent = selectedModel === 'auto' ? 'Auto' : short(selectedModel);
   const dUsed = (usage.dailySpent || 0) + (cfg.dailyOffset || 0);
   const dLeft = Math.max((cfg.dailyQuota || 10) - dUsed, 0);
-  $('footUsageBadge').textContent = `Baki: $${dLeft.toFixed(2)}`;
+  $('footUsageBadge').textContent = `${(cfg.lang === 'bn' ? 'বাকি' : 'Left')}: $${dLeft.toFixed(2)}`;
 }
 
 let modelQuery = '';
@@ -670,7 +677,7 @@ function createAssistantBlock(m, isLast, liveChatId) {
   if (isLast && m.confirmPaid) {
     const ev = m.confirmPaid;
     const card = el('div', 'confirm-card');
-    card.innerHTML = `<div>⚠️ <b>OpenCode Free 429 limit</b> reached. Paid model <b>${escHtml(short(ev.fallback_model))}</b> ($${escHtml(ev.price_in)}/$${escHtml(ev.price_out)} per 1M) use korbo?</div>`;
+    card.innerHTML = `<div>⚠️ <b>OpenCode Free 429 limit</b> reached. Paid model <b>${escHtml(short(ev.fallback_model))}</b> ($${escHtml(ev.price_in)}/$${escHtml(ev.price_out)} per 1M) Use it?</div>`;
     const btns = el('div', 'confirm-btns');
     const yes = el('button', 'confirm-yes', 'Yes, Use Paid Model');
     const no = el('button', 'confirm-no', 'Cancel ($0)');
@@ -715,7 +722,7 @@ function draw() {
   if (!cur || !cur.messages.length) {
     app.classList.add('home-glow');
     const wrap = el('div', 'home-wrap');
-    wrap.append(el('div', 'home-greet', mode === 'work' ? 'Work mode: ki kaj korbo?' : 'Aaj ki niye kaj korbo?'));
+    wrap.append(el('div', 'home-greet', mode === 'work' ? (cfg.lang === 'bn' ? 'ওয়ার্ক মোড: কী কাজ করবো?' : 'Work mode: What should we build?') : (cfg.lang === 'bn' ? 'আজ কী নিয়ে কাজ করবো?' : 'What would you like to work on today?')));
     const suggestions = mode === 'work' ? [
       ['Inspect /kaggle/working and list project files', 'M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2z'],
       ['Build & test a Python script with full verification', 'M4 17l6-6-6-6M12 19h8'],
@@ -979,7 +986,7 @@ async function startAudioFallback() {
           $('t').value += ($('t').value ? ' ' : '') + tj.text.trim();
           resizeInput();
         } else if (tj.error) {
-          alert('Voice transcribe hoyni: ' + tj.error);
+          alert((cfg.lang === 'bn' ? 'ভয়েস ট্রান্সক্রাইব হয়নি: ' : 'Voice transcription failed: ') + tj.error);
         }
       } catch(e) {
         alert('Voice error: ' + e.message);
@@ -990,7 +997,7 @@ async function startAudioFallback() {
     mediaRec.start();
     $('micBtn').classList.add('rec');
   } catch(err) {
-    alert('Mic permission denied ba available na: ' + err.message);
+    alert((cfg.lang === 'bn' ? 'মাইক্রোফোন অনুমতি দেওয়া হয়নি বা পাওয়া যায়নি: ' : 'Microphone permission denied or unavailable: ') + err.message);
   }
 }
 
@@ -1001,7 +1008,7 @@ $('micBtn').onclick = () => {
   if (SR) {
     try {
       const rec = new SR();
-      rec.lang = 'bn-BD';
+      rec.lang = (cfg.lang === 'bn' ? 'bn-BD' : 'en-US');
       rec.interimResults = false;
       activeSpeech = rec;
       $('micBtn').classList.add('rec');
@@ -1044,7 +1051,7 @@ function syncModeLock() {
     b.classList.toggle('hidden', locked && !isThis);
   });
   const engLabel = workEngine === 'freebuff' ? 'Freebuff' : workEngine === 'opencode' ? 'OpenCode CLI' : workEngine === 'claude' ? 'Claude Code CLI' : workEngine === 'kilo' ? 'Kilo Code CLI' : 'Native Agent';
-  $('t').placeholder = mode === 'work' ? `Give a task (${engLabel})...` : "What's next?";
+  $('t').placeholder = mode === 'work' ? (cfg.lang === 'bn' ? `একটি টাস্ক দিন (${engLabel})...` : `Give a task (${engLabel})...`) : (cfg.lang === 'bn' ? 'পরবর্তী কী?' : "What's next?");
 }
 
 document.querySelectorAll('.eng-pill').forEach(b => {
@@ -1052,9 +1059,9 @@ document.querySelectorAll('.eng-pill').forEach(b => {
     const cur = getCur();
     if (cur && cur.messages && cur.messages.length > 0) return;
     workEngine = b.dataset.eng;
-    if (workEngine === 'freebuff' && !String(selectedModel || '').startsWith('freebuff/')) {
-      const fbM = modelList.find(x => String(x.id).startsWith('freebuff/'));
-      if (fbM) { selectedModel = fbM.id; updateBadges(); saveAll(); }
+    if (workEngine === 'kilo' && !String(selectedModel || '').startsWith('kilo/')) {
+      const km = modelList.find(x => String(x.id).startsWith('kilo/'));
+      if (km) { selectedModel = km.id; updateBadges(); saveAll(); }
     }
     ensureClaudeCompatible();
     syncModeLock();
@@ -1416,13 +1423,13 @@ function renderQuotaBox() {
   for (const [mid, v] of Object.entries(usage.byModel || {})) {
     rows += `<tr><td>${escHtml(short(mid))}</td><td>${fmtTok(v.in)}</td><td>${fmtTok(v.out)}</td><td>$${Number(v.cost||0).toFixed(4)}</td></tr>`;
   }
-  if (!rows) rows = '<tr><td colspan="4" style="color:#777">Ekhono kono khoroch hoyni</td></tr>';
+  if (!rows) rows = '<tr><td colspan="4" style="color:#777">No usage recorded yet</td></tr>';
 
   $('quotaBox').innerHTML = `
-    <div class="q-row"><b>Daily Used: $${dUsed.toFixed(3)} / $${dQ.toFixed(2)}</b><span style="color:${barColor}">Baki: $${dLeft.toFixed(2)}</span></div>
+    <div class="q-row"><b>Daily Used: $${dUsed.toFixed(3)} / $${dQ.toFixed(2)}</b><span style="color:${barColor}">Left: $${dLeft.toFixed(2)}</span></div>
     <div class="q-bar"><div class="q-fill" style="width:${pct.toFixed(1)}%;background:${barColor}"></div></div>
-    <div class="q-row" style="color:var(--muted)"><span>Monthly: $${mUsed.toFixed(2)} / $${mQ.toFixed(0)}</span><span>Baki: $${mLeft.toFixed(2)}</span></div>
-    <div style="font-size:12px;color:var(--muted);margin-top:4px">Reset: ${h}h ${mi}m pore</div>
+    <div class="q-row" style="color:var(--muted)"><span>Monthly: $${mUsed.toFixed(2)} / $${mQ.toFixed(0)}</span><span>Left: $${mLeft.toFixed(2)}</span></div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">Resets in ${h}h ${mi}m</div>
     <table class="q-tbl"><tr><th>Model</th><th>In</th><th>Out</th><th>Cost</th></tr>${rows}</table>
   `;
 }
@@ -2123,7 +2130,7 @@ Promise.all([
       if (Array.isArray(lm) && !memoryItems.length) memoryItems = lm;
     } catch(e){}
   }
-  applyTheme(localStorage.getItem('adda_theme') || cfg.theme || 'oled', false);
+  applyTheme(localStorage.getItem('adda_theme') || cfg.theme || 'cream', false);
   applyEffort(localStorage.getItem('adda_effort') || cfg.effort || 'auto', false);
   updateActiveSkillBar();
   updateBadges();
@@ -2143,7 +2150,7 @@ window.addEventListener('storage', e => {
       memoryItems = nm;
       cfg = Object.assign(cfg, ncfg);
       selectedModel = localStorage.getItem('g_model') || selectedModel;
-      applyTheme(cfg.theme || 'oled', false);
+      applyTheme(cfg.theme || 'cream', false);
       applyEffort(cfg.effort || 'auto', false);
       updateBadges();
       renderChatList();
@@ -2164,7 +2171,7 @@ async function pollStateSync() {
       selectedModel = d.state.selectedModel || selectedModel;
       cfg = Object.assign(cfg, d.state.cfg || {});
       usage = d.state.usage || usage;
-      applyTheme(cfg.theme || 'oled', false);
+      applyTheme(cfg.theme || 'cream', false);
       applyEffort(cfg.effort || 'auto', false);
       updateBadges();
       renderChatList();
@@ -2193,7 +2200,7 @@ function applyEffort(val, persist = true){
 }
 function applyTheme(th, persist = true){
   const valid = ['oled', 'midnight', 'emerald', 'cream'];
-  const v = valid.includes(th) ? th : 'oled';
+  const v = valid.includes(th) ? th : 'cream';
   cfg.theme = v;
   document.documentElement.dataset.theme = v;
   document.querySelectorAll('#themeRow .theme-btn').forEach(b => {
@@ -2213,12 +2220,61 @@ if ($('effortBtn')) {
 if ($('effortSel')) {
   $('effortSel').onchange = () => applyEffort($('effortSel').value, true);
 }
+const I18N_UI = {
+  en: {
+    settings: 'Settings',
+    tabGeneral: 'General',
+    tabUsage: 'Usage',
+    tabMemory: 'Memory',
+    tabTools: 'Tools & Skills',
+    language: 'Language',
+    left: 'Left',
+    nextPlaceholder: "What's next?",
+  },
+  bn: {
+    settings: 'সেটিংস',
+    tabGeneral: 'সাধারণ',
+    tabUsage: 'ব্যবহার',
+    tabMemory: 'মেমরি',
+    tabTools: 'টুলস ও স্কিলস',
+    language: 'ভাষা (Language)',
+    left: 'বাকি',
+    nextPlaceholder: 'পরবর্তী কী?',
+  }
+};
+function applyLang(lang, persist = true) {
+  const v = (lang === 'bn') ? 'bn' : 'en';
+  cfg.lang = v;
+  document.documentElement.lang = v;
+  const sel = $('langSel');
+  if (sel) sel.value = v;
+  const t = I18N_UI[v];
+  const stitle = document.querySelector('.set-title');
+  if (stitle) stitle.textContent = t.settings;
+  const tabMap = { general: t.tabGeneral, usage: t.tabUsage, memory: t.tabMemory, tools: t.tabTools };
+  document.querySelectorAll('.set-tab').forEach(b => {
+    if (tabMap[b.dataset.stab]) b.textContent = tabMap[b.dataset.stab];
+  });
+  const ll = $('langLbl');
+  if (ll) ll.textContent = t.language;
+  if (typeof updateUsageBadge === 'function') { try { updateUsageBadge(); } catch {} }
+  if (typeof syncModeLock === 'function') { try { syncModeLock(); } catch {} }
+  if (typeof draw === 'function') { try { draw(); } catch {} }
+  if (persist) {
+    try { localStorage.setItem('adda_lang', v); } catch {}
+    if (typeof saveAll === 'function') saveAll();
+  }
+}
+if ($('langSel')) {
+  $('langSel').onchange = () => applyLang($('langSel').value, true);
+}
 document.querySelectorAll('#themeRow .theme-btn').forEach(b => {
   b.onclick = () => applyTheme(b.dataset.th, true);
 });
 try {
-  applyTheme(localStorage.getItem('adda_theme') || cfg.theme || 'oled', false);
+  applyTheme(localStorage.getItem('adda_theme') || cfg.theme || 'cream', false);
   applyEffort(localStorage.getItem('adda_effort') || cfg.effort || 'auto', false);
+  applyLang(localStorage.getItem('adda_lang') || cfg.lang || 'en', false);
 } catch {}
 
 setInterval(() => {
@@ -2435,9 +2491,21 @@ async function refresh(){
 async function continueWithGoogle(){
   const st = document.getElementById('st');
   if (CUR_ENV === 'colab'){
-    st.textContent = 'Opening Google Drive mount...';
-    await fetch('/gdrive_connect_colab?k=' + encodeURIComponent(K), {method:'POST'});
-    refresh();
+    st.className = 'wait';
+    st.textContent = 'Connecting Google Drive in Colab...';
+    try {
+      const r = await fetch('/gdrive_connect_colab?k=' + encodeURIComponent(K), {method:'POST'});
+      const d = await r.json();
+      if (!d.connected && d.error) {
+        st.className = 'wait';
+        st.textContent = d.error;
+      } else {
+        refresh();
+      }
+    } catch (e) {
+      st.className = 'wait';
+      st.textContent = 'Connection error: ' + e.message;
+    }
     return;
   }
   const r = await fetch('/gdrive_oauth_start?k=' + encodeURIComponent(K));
@@ -2981,7 +3049,7 @@ setInterval(poll, 1600);
                         mode = "cli_finished"
                     else:
                         emit({"type": "tool", "label": f"↻ {cli_err}", "kind": "step", "output": "Continuing seamlessly with Native Agent."})
-                elif mode == "work" and work_engine == "kilo":
+                elif (mode == "work" and work_engine == "kilo") or str(full_model).startswith("kilo/"):
                     last_user_text = ""
                     for _m in reversed(messages):
                         if _m.get("role") == "user":
@@ -2992,7 +3060,7 @@ setInterval(poll, 1600);
                                 last_user_text = str(_c)
                             break
                     k_prompt = ((extra_sys + "\n\n") if extra_sys else "") + last_user_text
-                    cli_res, cli_err = run_kilo_cli(k_prompt, emit, is_stopped, cwd=WORKDIR)
+                    cli_res, cli_err = run_kilo_cli(k_prompt, emit, is_stopped, cwd=WORKDIR, model=actual_model)
                     if cli_res is not None:
                         in_tok = max(len(k_prompt) // 4, 1)
                         out_tok = max(len(cli_res) // 4, 1)
@@ -3274,6 +3342,8 @@ GDRIVE_STATE["public_url"] = url.rstrip("/")
 magic_url = f"{url.rstrip('/')}/?u={USER_ID}&k={ACCESS_TOKEN}"
 fb_auth_url = f"{url.rstrip('/')}/freebuff_auth?k={ACCESS_TOKEN}"
 gd_auth_url = f"{url.rstrip('/')}/gdrive_auth?k={ACCESS_TOKEN}"
+if IS_COLAB and not os.path.isdir("/content/drive/MyDrive"):
+    print("  ℹ Colab Drive tip: run `from google.colab import drive; drive.mount('/content/drive')` in a cell for instant 1-tap Drive sync.", flush=True)
 # Freebuff background login removed for account safety
 _fb_tag = "Logged in ✓" if is_freebuff_logged_in() else "1-Tap Login"
 _gd_tag = f"Connected ✓ ({GDRIVE_STATE['folder_name']})" if GDRIVE_STATE.get("connected") else "1-Click Connect & 2-Min Backup"

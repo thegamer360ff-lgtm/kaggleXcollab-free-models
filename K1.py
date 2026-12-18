@@ -1119,14 +1119,23 @@ def fb_bridge_ensure(cwd=None):
     return True, ""
 
 
-def run_kilo_cli(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
+def run_kilo_cli(prompt: str, emit, is_stopped, cwd=None, timeout_s=240, model=None):
     kb = shutil.which("kilo") or shutil.which("kilocode")
     if not kb:
-        return None, "Kilo Code CLI is not installed."
-    emit({"type": "status", "text": "Running Kilo Code CLI..."})
+        return None, "Kilo Code CLI is not installed yet. Wait for setup to finish or run: npm install -g @kilocode/cli"
+    cli_model = str(model or "").strip()
+    if cli_model.lower().startswith("kilo/"):
+        cli_model = cli_model[5:]
+    cmd = [kb, "run", "--auto"]
+    if cli_model and cli_model.lower() not in ("auto", "kilo-auto/free"):
+        cmd += ["--model", cli_model]
+    elif cli_model.lower() == "kilo-auto/free":
+        cmd += ["--model", "kilo/auto-free"]
+    cmd.append(prompt)
+    emit({"type": "status", "text": f"Running Kilo Code CLI ({cli_model or 'auto-free'})..."})
     try:
         proc = sp.Popen(
-            [kb, "run", prompt],
+            cmd,
             cwd=cwd or WORKDIR,
             stdout=sp.PIPE,
             stderr=sp.STDOUT,
@@ -1155,9 +1164,12 @@ def run_kilo_cli(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
         proc.stdout.close()
         proc.wait(timeout=10)
         full = "".join(out_chunks).strip()
+        low_full = full.lower()
         if not full:
-            return None, "Kilo Code CLI returned no output (sign in via `kilo` in terminal once if needed)."
-        return "", None
+            return None, "Kilo Code CLI returned no output. Run 'kilo auth login' once in a terminal (free account, no card needed)."
+        if proc.returncode != 0 and any(k in low_full for k in ("unauthorized", "401", "not logged in", "sign in", "auth login", "unknown flag")):
+            return None, "Kilo Code CLI needs a one-time free login: run 'kilo auth login' in terminal (no credit card required)."
+        return full, None
     except Exception as e:
         return None, f"Kilo Code CLI error: {e}"
 
@@ -1259,14 +1271,41 @@ def _gd_api_req(url, token, method="GET", data=None, content_type="application/j
     with urllib.request.urlopen(req, timeout=45) as resp:
         return resp.read()
 
-def gdrive_connect_colab():
-    if not IS_COLAB:
-        return {"ok": False, "error": "Native Drive mount is only available on Google Colab. Use OAuth token on Kaggle."}
+_GD_MOUNT_STATE = {"running": False, "started_at": 0.0, "error": ""}
+
+def _gd_mount_worker():
     try:
         from google.colab import drive
+        drive.mount("/content/drive", force_remount=False)
+        if os.path.isdir("/content/drive/MyDrive"):
+            _GD_MOUNT_STATE["error"] = ""
+            gdrive_connect_colab()
+    except Exception as _me:
+        _GD_MOUNT_STATE["error"] = str(_me)[:220]
+    finally:
+        _GD_MOUNT_STATE["running"] = False
+
+def gdrive_connect_colab():
+    if not IS_COLAB:
+        return {"ok": False, "error": "Native Drive mount is only available on Google Colab. Use OAuth or rclone on Kaggle."}
+    try:
+        from google.colab import drive  # noqa: F401
         mount_root = "/content/drive"
         if not os.path.isdir(os.path.join(mount_root, "MyDrive")):
-            return {"ok": False, "error": "Drive not mounted yet. Run: from google.colab import drive; drive.mount('/content/drive') in a Colab cell first, then tap Continue with Google again."}
+            # Try launching native Colab mount once in background if not already running
+            if not _GD_MOUNT_STATE.get("running"):
+                _GD_MOUNT_STATE["running"] = True
+                _GD_MOUNT_STATE["started_at"] = time.time()
+                _GD_MOUNT_STATE["error"] = ""
+                threading.Thread(target=_gd_mount_worker, daemon=True).start()
+                msg = "Waiting for Google Drive mount permission in your Colab cell popup. If no popup appears, run: from google.colab import drive; drive.mount('/content/drive') in a cell, then tap Continue with Google again."
+            elif _GD_MOUNT_STATE.get("error"):
+                msg = f"Drive mount needs cell approval: {_GD_MOUNT_STATE['error']} — Run drive.mount('/content/drive') in a Colab cell first, then tap Continue with Google again."
+            else:
+                msg = "Google Drive mount is running — approve the Colab popup (or run drive.mount('/content/drive') in a Colab cell), then wait a few seconds."
+            with GDRIVE_LOCK:
+                GDRIVE_STATE["last_error"] = msg
+            return {"ok": False, "connected": False, "error": msg}
         my_drive = os.path.join(mount_root, "MyDrive")
         existing = [d for d in os.listdir(my_drive) if os.path.isdir(os.path.join(my_drive, d)) and d.lower().startswith("adda")]
         fname = _gd_next_session_name(existing)
@@ -2455,7 +2494,7 @@ PRICE_TABLE = [
 
 def get_price(model_id: str):
     low = model_id.lower()
-    if low.startswith("freebuff/"):
+    if low.startswith("freebuff/") or low.startswith("kilo/"):
         return (0.0, 0.0)
     if low.startswith("opencode/") and ("free" in low or "big-pickle" in low or "x-preview" in low):
         return (0.0, 0.0)
@@ -2472,6 +2511,8 @@ def get_provider(model_id: str) -> str:
         return "local-gpu"
     if model_id.startswith("opencode/"):
         return "opencode-free"
+    if model_id.startswith("kilo/"):
+        return "kilo-free"
     if "/" in model_id:
         return model_id.split("/")[0].lower()
     low = model_id.lower()
@@ -2493,6 +2534,8 @@ def get_brand_name(model_id: str) -> str:
         return "Local GPU"
     if low.startswith("opencode/"):
         return "OpenCode"
+    if low.startswith("kilo/"):
+        return "Kilo Free"
     if "gemini" in low:
         return "Gemini"
     if "claude" in low:
@@ -2519,7 +2562,7 @@ def get_model_profile(model_id: str) -> dict:
         max_out = 64000
     elif any(k in norm for k in ("gemini-4", "gemini-3", "gemini-2-5", "gemini-2-0-pro")):
         max_out = 65536
-    elif "deepseek" in norm:
+    elif "deepseek" in norm or norm.startswith("kilo/"):
         max_out = 65536
     elif norm.startswith("local/"):
         max_out = 16384
@@ -2580,9 +2623,53 @@ def fetch_opencode_free_models():
     except Exception:
         return fallback
 
+def fetch_kilo_free_models():
+    fallback = [
+        "kilo/kilo-auto/free",
+        "kilo/nvidia/nemotron-3.5-super-vl:free",
+        "kilo/nvidia/nemotron-3-ultra:free",
+        "kilo/nvidia/nemotron-3-nano-omni:free",
+        "kilo/meta/muse-ember-1.1:free",
+        "kilo/deepseek/deepseek-v4.1-flash:free",
+    ]
+    kb = shutil.which("kilo") or shutil.which("kilocode")
+    if not kb:
+        return fallback
+    try:
+        r = sp.run([kb, "models"], capture_output=True, text=True, timeout=15)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return fallback
+        found = []
+        for ln in r.stdout.splitlines():
+            s = _strip_ansi(ln).strip()
+            if not s or " " in s:
+                low_tok = s.split()[0] if s.split() else ""
+            else:
+                low_tok = s
+            low = low_tok.lower()
+            if not low_tok or low.startswith(("-", "=", "model", "available")):
+                continue
+            if "free" in low or low_tok.endswith(":free"):
+                mid = low_tok if low_tok.startswith("kilo/") else ("kilo/" + low_tok)
+                if mid not in found:
+                    found.append(mid)
+        for fb in fallback:
+            if fb not in found:
+                found.append(fb)
+        return found if found else fallback
+    except Exception:
+        return fallback
+
 FREEBUFF_MODELS = []  # Removed: use Freebuff directly in its own terminal/Desktop app
 OPENCODE_MODELS = fetch_opencode_free_models()
-ALL_MODELS = MODELS + [m for m in FREEBUFF_MODELS if m not in MODELS] + [m for m in LOCAL_MODELS if m not in MODELS and m not in FREEBUFF_MODELS] + [m for m in OPENCODE_MODELS if m not in MODELS and m not in FREEBUFF_MODELS and m not in LOCAL_MODELS]
+KILO_MODELS = fetch_kilo_free_models()
+ALL_MODELS = (
+    MODELS
+    + [m for m in FREEBUFF_MODELS if m not in MODELS]
+    + [m for m in LOCAL_MODELS if m not in MODELS and m not in FREEBUFF_MODELS]
+    + [m for m in OPENCODE_MODELS if m not in MODELS and m not in FREEBUFF_MODELS and m not in LOCAL_MODELS]
+    + [m for m in KILO_MODELS if m not in MODELS and m not in FREEBUFF_MODELS and m not in LOCAL_MODELS and m not in OPENCODE_MODELS]
+)
 
 # --- Persistent State ---
 def default_state():
@@ -2596,7 +2683,8 @@ def default_state():
         "cfg": {
             "temp": "auto",
             "effort": "auto",
-            "theme": "oled",
+            "theme": "cream",
+            "lang": "en",
             "system": "",
             "dailyQuota": 10.0,
             "monthlyQuota": 100.0,
@@ -2907,7 +2995,7 @@ def exec_work_tool(name: str, args: dict) -> str:
         return f"Tool error: {e}"
 
 PAGE_HEAD = r"""<!doctype html>
-<html lang="bn">
+<html lang="en" data-theme="cream">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover,interactive-widget=resizes-content">
