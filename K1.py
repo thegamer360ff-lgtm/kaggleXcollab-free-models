@@ -344,6 +344,34 @@ def _write_claude_config(model_id=None):
                 _f.write(_body)
     return envs
 
+    # On-demand AI video asset skills (zero startup download time)
+    _t3_dir = os.path.join(HOME, ".claude", "skills", "trellis-3d")
+    _t3_md = os.path.join(_t3_dir, "SKILL.md")
+    if not os.path.exists(_t3_md):
+        os.makedirs(_t3_dir, exist_ok=True)
+        with open(_t3_md, "w", encoding="utf-8") as f:
+            f.write(
+                "---\nname: trellis-3d\n"
+                "description: Generate 3D meshes (.glb) from a single image using microsoft/TRELLIS on GPU for Blender/Three.js/Remotion videos.\n---\n\n"
+                "# TRELLIS (Image -> 3D GLB for Video)\n"
+                "- Only install on demand when the user asks to turn an image into a 3D model for a video (requires NVIDIA GPU with ~16GB+ VRAM).\n"
+                "- Clone: `git clone --recurse-submodules https://github.com/microsoft/TRELLIS.git`\n"
+                "- Export the generated asset to `./outputs/<name>.glb`, then import it into Blender (`bpy.ops.import_scene.gltf`) or Three.js for camera animation & video rendering.\n"
+            )
+    _as_dir = os.path.join(HOME, ".claude", "skills", "ace-step-music")
+    _as_md = os.path.join(_as_dir, "SKILL.md")
+    if not os.path.exists(_as_md):
+        os.makedirs(_as_dir, exist_ok=True)
+        with open(_as_md, "w", encoding="utf-8") as f:
+            f.write(
+                "---\nname: ace-step-music\n"
+                "description: Generate royalty-free background music and soundtracks using ACE-Music/ACE-Step on GPU for videos.\n---\n\n"
+                "# ACE-Step (AI Soundtrack for Video)\n"
+                "- Only install on demand when the user asks for original background music or a soundtrack for a video.\n"
+                "- Clone: `git clone https://github.com/ACE-Music/ACE-Step.git`\n"
+                "- Generate `.wav`/`.mp3` into `./outputs/`, then mix/sync it with the video using FFmpeg or Remotion `<Audio />`.\n"
+            )
+
 def _sk_name(md, fallback):
     try:
         with open(md, encoding="utf-8", errors="ignore") as _mf:
@@ -1226,6 +1254,126 @@ def run_kilo_cli(prompt: str, emit, is_stopped, cwd=None, timeout_s=240, model=N
     except Exception as e:
         return None, f"Kilo Code CLI error: {e}"
 
+
+
+# ===================== KILO CODE CLI AUTO LOGIN (/kilo_auth) =====================
+KILO_AUTH_STATE = {
+    "running": False,
+    "url": "",
+    "code": "",
+    "log": "",
+    "error": "",
+    "proc": None,
+}
+KILO_AUTH_LOCK = threading.Lock()
+
+def is_kilo_logged_in() -> bool:
+    if os.environ.get("KILOCODE_TOKEN", "").strip():
+        return True
+    auth_file = os.path.join(HOME, ".local", "share", "kilo", "auth.json")
+    try:
+        if os.path.exists(auth_file) and os.path.getsize(auth_file) > 10:
+            with open(auth_file, encoding="utf-8") as _f:
+                d = json.load(_f)
+            if isinstance(d, dict) and d:
+                return True
+    except Exception:
+        pass
+    return False
+
+def get_kilo_auth_status() -> dict:
+    with KILO_AUTH_LOCK:
+        st = {
+            "installed": bool(shutil.which("kilo") or shutil.which("kilocode")),
+            "logged_in": is_kilo_logged_in(),
+            "running": KILO_AUTH_STATE["running"],
+            "url": KILO_AUTH_STATE["url"],
+            "code": KILO_AUTH_STATE["code"],
+            "log": KILO_AUTH_STATE["log"][-1000:],
+            "error": KILO_AUTH_STATE["error"],
+        }
+    return st
+
+def set_kilo_token(token: str) -> dict:
+    tok = (token or "").strip()
+    if not tok:
+        return {"ok": False, "error": "Token is required."}
+    os.environ["KILOCODE_TOKEN"] = tok
+    try:
+        _live = fetch_kilo_free_models()
+        for _m in _live:
+            if _m not in KILO_MODELS:
+                KILO_MODELS.append(_m)
+            if _m not in ALL_MODELS:
+                ALL_MODELS.append(_m)
+    except Exception:
+        pass
+    return {"ok": True, "logged_in": True}
+
+def start_kilo_login(force: bool = False):
+    with KILO_AUTH_LOCK:
+        if is_kilo_logged_in() and not force:
+            return get_kilo_auth_status()
+        if KILO_AUTH_STATE["running"] and not force:
+            return get_kilo_auth_status()
+        old_p = KILO_AUTH_STATE.get("proc")
+        if old_p is not None and force:
+            try:
+                old_p.kill()
+            except Exception:
+                pass
+        kb = shutil.which("kilo") or shutil.which("kilocode")
+        if not kb:
+            KILO_AUTH_STATE.update({"running": False, "error": "Kilo Code CLI is still installing. Wait a few seconds and tap Retry."})
+            return get_kilo_auth_status()
+        KILO_AUTH_STATE.update({"running": True, "url": "", "code": "", "log": "", "error": "", "proc": None})
+
+    def _worker():
+        try:
+            proc = sp.Popen(
+                [kb, "auth", "login"],
+                stdin=sp.PIPE,
+                stdout=sp.PIPE,
+                stderr=sp.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            with KILO_AUTH_LOCK:
+                KILO_AUTH_STATE["proc"] = proc
+            for ln in iter(proc.stdout.readline, ""):
+                clean = _strip_ansi(ln)
+                if not clean:
+                    continue
+                with KILO_AUTH_LOCK:
+                    KILO_AUTH_STATE["log"] = (KILO_AUTH_STATE["log"] + clean)[-2400:]
+                    m_url = re.search(r"https?://[^\s\)\]>\"'`]+", clean)
+                    if m_url and not KILO_AUTH_STATE["url"]:
+                        KILO_AUTH_STATE["url"] = m_url.group(0).rstrip(".,;:")
+                    m_code = re.search(r'(?:code|enter)[:\s]+([A-Z0-9]{4}-[A-Z0-9]{4,6}|[A-Z0-9]{6,10})', clean, re.I)
+                    if m_code and not KILO_AUTH_STATE["code"]:
+                        KILO_AUTH_STATE["code"] = m_code.group(1)
+            proc.stdout.close()
+            proc.wait(timeout=15)
+            if is_kilo_logged_in():
+                try:
+                    _live = fetch_kilo_free_models()
+                    for _m in _live:
+                        if _m not in KILO_MODELS:
+                            KILO_MODELS.append(_m)
+                        if _m not in ALL_MODELS:
+                            ALL_MODELS.append(_m)
+                except Exception:
+                    pass
+        except Exception as e:
+            with KILO_AUTH_LOCK:
+                KILO_AUTH_STATE["error"] = str(e)[:200]
+        finally:
+            with KILO_AUTH_LOCK:
+                KILO_AUTH_STATE["running"] = False
+                KILO_AUTH_STATE["proc"] = None
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return get_kilo_auth_status()
 
 def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
     return None, 'Freebuff wrapper disabled to protect your account (Freebuff prohibits third-party GUI wrappers and issues strikes). Use OpenCode CLI, Claude Code CLI, Aider, or Native Agent instead.'

@@ -2571,6 +2571,101 @@ setInterval(refresh, 5000);
             else:
                 body = f"<html><body style='background:#0e0f12;color:#fcd34d;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh'><div><h2>Drive Connection Failed</h2><p>{res.get('error','Unknown error')}</p><p><a href='/gdrive_auth?k={ACCESS_TOKEN}' style='color:#60a5fa'>Try again →</a></p></div></body></html>"
             self.reply(body, "text/html; charset=utf-8")
+        elif path == "/kilo_auth":
+            start_kilo_login(force=False)
+            page = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kilo Code CLI — Free Login</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#faf7f0;color:#222;font-family:system-ui,-apple-system,sans-serif;padding:20px;box-sizing:border-box}
+.card{width:100%;max-width:440px;background:#fff;border:1px solid #e6dfd1;border-radius:16px;padding:24px;box-shadow:0 12px 36px rgba(0,0,0,.08)}
+h1{font-size:20px;margin:0 0 8px}
+p{color:#555;font-size:13.5px;line-height:1.5;margin:0 0 14px}
+.ok{background:#e7f6ec;border:1px solid #9fd3b0;color:#1b5e34;padding:10px 12px;border-radius:10px;font-size:13px;font-weight:600;margin-bottom:14px}
+.wait{background:#fff6e0;border:1px solid #f0d08a;color:#7a5400;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:14px;line-height:1.45}
+.btn{display:inline-flex;align-items:center;justify-content:center;width:100%;box-sizing:border-box;padding:11px 14px;border-radius:10px;border:none;background:#35694e;color:#fff;font-weight:600;font-size:14px;cursor:pointer;text-decoration:none;margin-top:8px}
+.btn2{display:inline-flex;align-items:center;justify-content:center;width:100%;box-sizing:border-box;padding:10px 14px;border-radius:10px;border:1px solid #d8d0c0;background:#f5f0e6;color:#333;font-weight:500;font-size:13px;cursor:pointer;margin-top:8px}
+.code{background:#f5f0e6;border:1px dashed #35694e;border-radius:10px;padding:10px;text-align:center;font-family:monospace;font-size:20px;font-weight:700;letter-spacing:2px;margin:10px 0}
+pre{background:#1b1d22;color:#d6dae3;padding:10px;border-radius:10px;font-size:11px;max-height:150px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin-top:12px}
+input{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:9px;border:1px solid #d8d0c0;background:#fff;font-size:12.5px;margin-top:6px}
+details{margin-top:14px;border-top:1px solid #eee6d8;padding-top:10px}
+summary{cursor:pointer;font-size:12px;color:#666}
+</style></head><body><div class="card">
+<h1>Kilo Code CLI Login</h1>
+<p>One-time free sign-in (no credit card required). Once connected, all Kilo free models appear automatically in Adda.</p>
+<div id="st" class="wait">Checking Kilo login status...</div>
+<a id="loginLink" class="btn" href="#" target="_blank" style="display:none">Open Kilo Login Page →</a>
+<div id="codeBox" class="code" style="display:none"></div>
+<button class="btn2" onclick="restart()">Refresh / Restart Login Link</button>
+<pre id="logBox" style="display:none"></pre>
+<details>
+  <summary>Alternative: Paste KILOCODE_TOKEN</summary>
+  <input id="tokInp" type="password" placeholder="Paste KILOCODE_TOKEN">
+  <button class="btn2" onclick="saveTok()">Save Token</button>
+</details>
+</div>
+<script>
+const K = new URLSearchParams(location.search).get('k') || '';
+async function poll(){
+  try {
+    const r = await fetch('/kilo_auth_status?k=' + encodeURIComponent(K), {cache:'no-store'});
+    const d = await r.json();
+    const st = document.getElementById('st');
+    const lk = document.getElementById('loginLink');
+    const cb = document.getElementById('codeBox');
+    const lb = document.getElementById('logBox');
+    if (d.logged_in){
+      st.className = 'ok';
+      st.textContent = 'Connected ✓ — Kilo Code CLI is signed in! Return to Adda and pick Kilo Free.';
+      lk.style.display = 'none'; cb.style.display = 'none';
+      return;
+    }
+    if (d.error){
+      st.className = 'wait';
+      st.textContent = d.error;
+    } else if (d.url){
+      st.className = 'wait';
+      st.textContent = 'Tap the button below to sign in (free account, no card):';
+      lk.href = d.url;
+      lk.style.display = 'inline-flex';
+    } else if (!d.installed){
+      st.textContent = 'Installing Kilo Code CLI... wait a moment.';
+    } else {
+      st.textContent = 'Generating Kilo login link...';
+    }
+    if (d.code){
+      cb.textContent = d.code;
+      cb.style.display = 'block';
+    } else {
+      cb.style.display = 'none';
+    }
+    if (d.log){
+      lb.textContent = d.log;
+      lb.style.display = 'block';
+    }
+  } catch (e) {
+    document.getElementById('st').textContent = 'Status check failed: ' + e.message;
+  }
+}
+async function restart(){
+  document.getElementById('st').textContent = 'Restarting Kilo login...';
+  await fetch('/kilo_auth_start?k=' + encodeURIComponent(K), {method:'POST'});
+  setTimeout(poll, 700);
+}
+async function saveTok(){
+  const token = document.getElementById('tokInp').value.trim();
+  if (!token) return;
+  const r = await fetch('/kilo_auth_token?k=' + encodeURIComponent(K), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token})});
+  const d = await r.json();
+  if (d.ok) poll();
+  else document.getElementById('st').textContent = d.error || 'Failed to save token.';
+}
+poll();
+setInterval(poll, 2500);
+</script></body></html>"""
+            _hdrs = [("Set-Cookie", f"adda_auth={ACCESS_TOKEN}; Path=/; Max-Age=2592000; SameSite=Lax")] if qtok else None
+            self.reply(page, "text/html; charset=utf-8", 200, _hdrs)
+        elif path == "/kilo_auth_status":
+            self.reply(json.dumps(get_kilo_auth_status(), ensure_ascii=False))
         elif path == "/gdrive_status":
             self.reply(json.dumps(gdrive_status(), ensure_ascii=False))
         elif path == "/gdrive_files":
@@ -2807,6 +2902,12 @@ setInterval(poll, 1600);
             return
 
         _pp = self.path.split("?", 1)[0]
+        if _pp == "/kilo_auth_start":
+            self.reply(json.dumps(start_kilo_login(force=True), ensure_ascii=False))
+            return
+        if _pp == "/kilo_auth_token":
+            self.reply(json.dumps(set_kilo_token(q.get("token", "")), ensure_ascii=False))
+            return
         if _pp == "/gdrive_connect_colab":
             self.reply(json.dumps(gdrive_connect_colab(), ensure_ascii=False))
             return
@@ -3379,7 +3480,15 @@ _gd_tag = f"Connected ✓ ({GDRIVE_STATE['folder_name']})" if GDRIVE_STATE.get("
 print("=" * 68, flush=True)
 print(f"  1) Adda GUI (Access):\n     {magic_url}", flush=True)
 print(f"  2) Google Drive ({_gd_tag}):\n     {gd_auth_url}", flush=True)
+kilo_auth_url = f"{url.rstrip('/')}/kilo_auth?k={ACCESS_TOKEN}"
+_kilo_tag = "Logged in ✓" if is_kilo_logged_in() else "Free 1-Tap Login"
+print(f"  3) Kilo Code CLI ({_kilo_tag}):\n     {kilo_auth_url}", flush=True)
 print("  ℹ Freebuff wrapper disabled (use Freebuff directly in terminal/Desktop to avoid account strikes).", flush=True)
+if not is_kilo_logged_in() and (shutil.which("kilo") or shutil.which("kilocode")):
+    try:
+        start_kilo_login(force=False)
+    except Exception:
+        pass
 print("=" * 68, flush=True)
 if GPU_INFO.get("available"):
     print(f"GPU: {GPU_INFO['count']}x {GPU_INFO['name']} ({GPU_INFO['total_vram_mb']/1024:.1f} GB) · Local model: {GPU_INFO['model']} (ready={GPU_INFO['ready']})", flush=True)
