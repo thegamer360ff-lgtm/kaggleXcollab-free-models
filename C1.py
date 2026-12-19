@@ -27,28 +27,6 @@ IS_COLAB = os.path.isdir("/content")
 IS_KAGGLE = False
 ENV_NAME = "colab" if IS_COLAB else "local"
 
-# Auto-mount Google Drive inside Colab when running in an interactive notebook cell (%run / exec)
-if IS_COLAB:
-    if os.path.isdir("/content/drive/MyDrive"):
-        print("✓ Google Drive already mounted at /content/drive", flush=True)
-    else:
-        try:
-            _ip = None
-            try:
-                _ip = get_ipython()  # noqa: F821
-            except NameError:
-                _ip = None
-            if _ip is not None:
-                from google.colab import drive as _gd
-                print("⏳ Mounting Google Drive (approve popup)...", flush=True)
-                _gd.mount("/content/drive")
-                if os.path.isdir("/content/drive/MyDrive"):
-                    print("✓ Google Drive mounted at /content/drive", flush=True)
-            else:
-                print("ℹ To auto-mount Drive in this same cell, run with `%run full_colab.py` instead of `!python full_colab.py`.", flush=True)
-        except Exception as _gde:
-            print(f"⚠ Google Drive auto-mount skipped: {_gde}", flush=True)
-
 PROXY_URL = os.environ.get("MODEL_PROXY_URL", "").strip()
 PROXY_KEY = os.environ.get("MODEL_PROXY_API_KEY", "").strip()
 HAS_KAGGLE_PROXY = bool(PROXY_URL and PROXY_KEY)
@@ -1141,59 +1119,113 @@ def fb_bridge_ensure(cwd=None):
     return True, ""
 
 
+def _clean_kilo_model_id(raw_model: str) -> str:
+    m = _strip_ansi(str(raw_model or "")).strip()
+    m = re.sub(r'^[^a-zA-Z0-9]+', '', m)  # strip stray ~, bullets, ANSI leftovers
+    low = m.lower()
+    if not m or low in ("auto", "auto-free", "kilo/auto-free", "kilo-auto/free", "kilo/kilo-auto"):
+        return "kilo/kilo-auto/free"
+    # Fix accidentally doubled prefixes like kilo/kilo/...
+    while m.lower().startswith("kilo/kilo/"):
+        m = m[5:]
+    # ALWAYS keep provider/model format required by Kilo Code CLI (NEVER strip leading kilo/)
+    if "/" not in m:
+        return f"kilo/{m}"
+    # Known external providers supported directly by Kilo CLI
+    known_ext = ("openrouter/", "chutes/", "opencode/", "anthropic/", "openai/", "google/", "ollama/", "lmstudio/", "inception/")
+    if m.lower().startswith("kilo/") or m.lower().startswith(known_ext):
+        return m
+    # Bare org/model like "nvidia/nemotron-..." -> prefix with "kilo/" gateway provider
+    return f"kilo/{m}"
+
+def _exec_kilo_once(kb: str, cli_model: str, prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
+    cmd = [kb, "run", "--auto"]
+    if cli_model:
+        cmd += ["--model", cli_model]
+    cmd.append(prompt)
+    proc = sp.Popen(
+        cmd,
+        cwd=cwd or WORKDIR,
+        stdout=sp.PIPE,
+        stderr=sp.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    out_chunks = []
+    err_buf = []
+    streaming = False
+    t0 = time.time()
+    for ln in iter(proc.stdout.readline, ""):
+        if is_stopped():
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            break
+        if time.time() - t0 > timeout_s:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            break
+        clean = _strip_ansi(ln)
+        if not clean:
+            continue
+        out_chunks.append(clean)
+        s = clean.strip()
+        # Hold back early JSON/error lines so we can cleanly auto-retry without dumping raw errors
+        if not streaming and (
+            s.startswith("Error:")
+            or s.startswith("{")
+            or s.startswith("}")
+            or '"UnknownError"' in s
+            or '"message":' in s
+            or '"ref":' in s
+            or "Model not found:" in s
+        ):
+            err_buf.append(clean)
+            continue
+        if err_buf and not streaming:
+            # Flush if it turns out to be normal output
+            joined_e = "".join(err_buf)
+            if "Model not found:" not in joined_e and '"UnknownError"' not in joined_e:
+                for eb in err_buf:
+                    emit({"type": "token", "text": eb})
+                err_buf = []
+        streaming = True
+        emit({"type": "token", "text": clean})
+    proc.stdout.close()
+    proc.wait(timeout=10)
+    return "".join(out_chunks).strip(), proc.returncode, "".join(err_buf).strip(), streaming
+
 def run_kilo_cli(prompt: str, emit, is_stopped, cwd=None, timeout_s=240, model=None):
     kb = shutil.which("kilo") or shutil.which("kilocode")
     if not kb:
         return None, "Kilo Code CLI is not installed yet. Wait for setup to finish or run: npm install -g @kilocode/cli"
-    cli_model = str(model or "").strip()
-    if cli_model.lower().startswith("kilo/"):
-        cli_model = cli_model[5:]
-    cmd = [kb, "run", "--auto"]
-    if cli_model and cli_model.lower() not in ("auto", "kilo-auto/free"):
-        cmd += ["--model", cli_model]
-    elif cli_model.lower() == "kilo-auto/free":
-        cmd += ["--model", "kilo/auto-free"]
-    cmd.append(prompt)
-    emit({"type": "status", "text": f"Running Kilo Code CLI ({cli_model or 'auto-free'})..."})
+    cli_model = _clean_kilo_model_id(model)
+    emit({"type": "status", "text": f"Running Kilo Code CLI ({cli_model})..."})
     try:
-        proc = sp.Popen(
-            cmd,
-            cwd=cwd or WORKDIR,
-            stdout=sp.PIPE,
-            stderr=sp.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        out_chunks = []
-        t0 = time.time()
-        for ln in iter(proc.stdout.readline, ""):
-            if is_stopped():
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                break
-            if time.time() - t0 > timeout_s:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                break
-            clean = _strip_ansi(ln)
-            if clean:
-                out_chunks.append(clean)
-                emit({"type": "token", "text": clean})
-        proc.stdout.close()
-        proc.wait(timeout=10)
-        full = "".join(out_chunks).strip()
-        low_full = full.lower()
+        full, rc, err_txt, streamed = _exec_kilo_once(kb, cli_model, prompt, emit, is_stopped, cwd=cwd, timeout_s=timeout_s)
+        low_full = (full or "").lower()
+        # Auto-retry with kilo/kilo-auto/free if selected model slug is missing or rejected
+        model_missing = ("model not found:" in low_full) or ("unknownerror" in low_full and "unexpected server error" in low_full)
+        if model_missing and not streamed and cli_model != "kilo/kilo-auto/free" and not is_stopped():
+            emit({"type": "tool", "label": f"↻ {cli_model} unavailable — switching to kilo/kilo-auto/free", "kind": "step", "output": "Retrying with Kilo Auto Free router."})
+            full, rc, err_txt, streamed = _exec_kilo_once(kb, "kilo/kilo-auto/free", prompt, emit, is_stopped, cwd=cwd, timeout_s=timeout_s)
+            low_full = (full or "").lower()
+            model_missing = ("model not found:" in low_full) or ("unknownerror" in low_full and "unexpected server error" in low_full)
         if not full:
             return None, "Kilo Code CLI returned no output. Run 'kilo auth login' once in a terminal (free account, no card needed)."
-        if proc.returncode != 0 and any(k in low_full for k in ("unauthorized", "401", "not logged in", "sign in", "auth login", "unknown flag")):
+        if rc != 0 and any(k in low_full for k in ("unauthorized", "401", "not logged in", "sign in", "auth login")):
             return None, "Kilo Code CLI needs a one-time free login: run 'kilo auth login' in terminal (no credit card required)."
+        if model_missing and not streamed:
+            return None, f"Kilo model unavailable ({cli_model}). Try 'kilo/kilo-auto/free' or check `kilo models` in terminal."
+        if not streamed and full:
+            emit({"type": "token", "text": full})
         return full, None
     except Exception as e:
         return None, f"Kilo Code CLI error: {e}"
+
 
 def run_freebuff_bridge(prompt: str, emit, is_stopped, cwd=None, timeout_s=240):
     return None, 'Freebuff wrapper disabled to protect your account (Freebuff prohibits third-party GUI wrappers and issues strikes). Use OpenCode CLI, Claude Code CLI, Aider, or Native Agent instead.'
@@ -1806,7 +1838,19 @@ def _run_setup_all():
             _log_rt("⏳ Checking Kilo Code CLI...")
             _kb = ensure_kilo_cli()
             SETUP_STATUS["kilo"] = bool(_kb)
-            _log_rt(f"{'✓' if _kb else '⚠'} Kilo Code CLI: {_kb or 'not installed'}")
+            if _kb:
+                try:
+                    _live_km = fetch_kilo_free_models()
+                    for _km in _live_km:
+                        if _km not in KILO_MODELS:
+                            KILO_MODELS.append(_km)
+                        if _km not in ALL_MODELS:
+                            ALL_MODELS.append(_km)
+                    _log_rt(f"✓ Kilo Code CLI: {_kb} ({len(_live_km)} free models loaded)")
+                except Exception:
+                    _log_rt(f"✓ Kilo Code CLI: {_kb}")
+            else:
+                _log_rt("⚠ Kilo Code CLI: not installed")
         except Exception as e:
             _log_rt(f"⚠ Kilo Code CLI note: {e}")
     if INSTALL_AIDER:
@@ -2659,39 +2703,35 @@ def fetch_opencode_free_models():
 def fetch_kilo_free_models():
     fallback = [
         "kilo/kilo-auto/free",
-        "kilo/nvidia/nemotron-3.5-super-vl:free",
-        "kilo/nvidia/nemotron-3-ultra:free",
-        "kilo/nvidia/nemotron-3-nano-omni:free",
-        "kilo/meta/muse-ember-1.1:free",
-        "kilo/deepseek/deepseek-v4.1-flash:free",
     ]
     kb = shutil.which("kilo") or shutil.which("kilocode")
     if not kb:
         return fallback
     try:
-        r = sp.run([kb, "models"], capture_output=True, text=True, timeout=15)
+        r = sp.run([kb, "models"], capture_output=True, text=True, timeout=20)
         if r.returncode != 0 or not (r.stdout or "").strip():
             return fallback
-        found = []
+        found = ["kilo/kilo-auto/free"]
         for ln in r.stdout.splitlines():
             s = _strip_ansi(ln).strip()
-            if not s or " " in s:
-                low_tok = s.split()[0] if s.split() else ""
-            else:
-                low_tok = s
-            low = low_tok.lower()
-            if not low_tok or low.startswith(("-", "=", "model", "available")):
+            if not s:
                 continue
-            if "free" in low or low_tok.endswith(":free"):
-                mid = low_tok if low_tok.startswith("kilo/") else ("kilo/" + low_tok)
-                if mid not in found:
-                    found.append(mid)
-        for fb in fallback:
-            if fb not in found:
-                found.append(fb)
-        return found if found else fallback
+            tok = s.split()[0]
+            # Remove stray leading ~, *, bullets, etc.
+            tok = re.sub(r'^[^a-zA-Z0-9]+', '', tok).strip()
+            # Keep only valid provider/model slugs
+            if not re.match(r'^[a-zA-Z0-9._-]+/[a-zA-Z0-9._:/-]+$', tok):
+                continue
+            low = tok.lower()
+            if "free" not in low:
+                continue
+            mid = _clean_kilo_model_id(tok)
+            if mid and mid not in found:
+                found.append(mid)
+        return found
     except Exception:
         return fallback
+
 
 FREEBUFF_MODELS = []  # Removed: use Freebuff directly in its own terminal/Desktop app
 OPENCODE_MODELS = fetch_opencode_free_models()

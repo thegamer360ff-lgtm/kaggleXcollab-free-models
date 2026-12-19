@@ -3326,6 +3326,35 @@ threading.Thread(target=_keepalive_loop, daemon=True).start()
 server = ThreadingServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 _log_rt(f"✓ Local HTTP server listening on 127.0.0.1:{server.server_port}")
+# Auto-mount Google Drive right before opening tunnel/links (after all installs complete)
+if IS_COLAB:
+    if os.path.isdir("/content/drive/MyDrive"):
+        _log_rt("✓ Google Drive already mounted at /content/drive")
+        try:
+            gdrive_connect_colab()
+        except Exception:
+            pass
+    else:
+        try:
+            _ip = None
+            try:
+                _ip = get_ipython()  # noqa: F821
+            except NameError:
+                _ip = None
+            if _ip is not None:
+                from google.colab import drive as _gd
+                _log_rt("⏳ Mounting Google Drive (approve popup)...")
+                _gd.mount("/content/drive")
+                if os.path.isdir("/content/drive/MyDrive"):
+                    _log_rt("✓ Google Drive mounted at /content/drive")
+                    try:
+                        gdrive_connect_colab()
+                    except Exception:
+                        pass
+            else:
+                _log_rt("ℹ Tip: run with `%run full_colab.py` (instead of `!python`) for automatic Drive popup before links.")
+        except Exception as _gde:
+            _log_rt(f"⚠ Google Drive auto-mount skipped: {_gde}")
 _log_rt("⏳ Opening public Gradio tunnel...")
 url = None
 for _t_try in range(1, 4):
